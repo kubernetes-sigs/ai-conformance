@@ -138,8 +138,9 @@ func TestObserveNegativeJob(t *testing.T) {
 	const (
 		ns      = "gang"
 		jobName = "neg-job"
-		window  = 200 * time.Millisecond
+		window  = 400 * time.Millisecond
 		poll    = 10 * time.Millisecond
+		maxGap  = 100 * time.Millisecond
 	)
 	suspend := true
 	negJob := func() *batchv1.Job {
@@ -157,12 +158,18 @@ func TestObserveNegativeJob(t *testing.T) {
 	// The client rate limiter error from #84, returned when a request would
 	// not finish before the poll deadline.
 	rateLimited := errors.New("client rate limiter Wait returned an error: rate: Wait(n=1) would exceed context deadline")
+	forbidden := apierrors.NewForbidden(schema.GroupResource{Resource: "pods"}, "", errors.New("denied"))
+	unavailable := apierrors.NewServiceUnavailable("apiserver is shutting down")
+	var rateLimitedCalls atomic.Int32
 
 	tests := []struct {
-		name    string
-		objects []runtime.Object
-		setup   func(*kubefake.Clientset)
-		wantErr string
+		name          string
+		objects       []runtime.Object
+		setup         func(*kubefake.Clientset)
+		poll, maxGap  time.Duration
+		wantErr       string
+		wantForbidden bool
+		verify        func(*testing.T)
 	}{
 		{
 			name:    "pending job with no bound pod passes",
@@ -194,16 +201,33 @@ func TestObserveNegativeJob(t *testing.T) {
 			wantErr: "no successful observation",
 		},
 		{
-			name:    "rate limiter error after successful polls passes",
+			name:    "no observation in a window shorter than the gap limit fails",
+			objects: []runtime.Object{negJob()},
+			maxGap:  time.Second,
+			setup: func(c *kubefake.Clientset) {
+				c.PrependReactor("get", "jobs", func(k8stesting.Action) (bool, runtime.Object, error) {
+					return true, nil, apierrors.NewTimeoutError("request timed out", 0)
+				})
+			},
+			wantErr: "during the 400ms verification window",
+		},
+		{
+			name:    "rate limiter errors between successful polls pass",
 			objects: []runtime.Object{negJob()},
 			setup: func(c *kubefake.Clientset) {
 				var calls atomic.Int32
 				c.PrependReactor("get", "jobs", func(k8stesting.Action) (bool, runtime.Object, error) {
-					if calls.Add(1) > 3 {
+					if n := calls.Add(1); n > 3 && n <= 5 {
+						rateLimitedCalls.Add(1)
 						return true, nil, rateLimited
 					}
 					return false, nil, nil
 				})
+			},
+			verify: func(t *testing.T) {
+				if got := rateLimitedCalls.Load(); got != 2 {
+					t.Fatalf("rate limiter error injected %d times, want 2", got)
+				}
 			},
 		},
 		{
@@ -226,12 +250,62 @@ func TestObserveNegativeJob(t *testing.T) {
 				var calls atomic.Int32
 				c.PrependReactor("list", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
 					if calls.Add(1) > 3 {
-						return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "pods"}, "", errors.New("denied"))
+						return true, nil, forbidden
 					}
 					return false, nil, nil
 				})
 			},
-			wantErr: "forbidden",
+			wantForbidden: true,
+		},
+		{
+			name:    "forbidden response returned after the window deadline fails",
+			objects: []runtime.Object{negJob()},
+			setup: func(c *kubefake.Clientset) {
+				var calls atomic.Int32
+				c.PrependReactor("get", "jobs", func(k8stesting.Action) (bool, runtime.Object, error) {
+					if calls.Add(1) == 4 {
+						time.Sleep(window)
+						return true, nil, forbidden
+					}
+					return false, nil, nil
+				})
+			},
+			wantForbidden: true,
+		},
+		{
+			name:    "service unavailable for the rest of the window after a success fails",
+			objects: []runtime.Object{negJob()},
+			setup: func(c *kubefake.Clientset) {
+				var calls atomic.Int32
+				c.PrependReactor("list", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+					if calls.Add(1) > 3 {
+						return true, nil, unavailable
+					}
+					return false, nil, nil
+				})
+			},
+			wantErr: "more than the 100ms limit",
+		},
+		{
+			name:    "outage longer than the gap limit fails even after recovery",
+			objects: []runtime.Object{negJob()},
+			setup: func(c *kubefake.Clientset) {
+				start := time.Now()
+				c.PrependReactor("list", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+					if since := time.Since(start); since > 50*time.Millisecond && since < 250*time.Millisecond {
+						return true, nil, unavailable
+					}
+					return false, nil, nil
+				})
+			},
+			wantErr: "more than the 100ms limit",
+		},
+		{
+			name:    "window ending long after the last observation fails",
+			objects: []runtime.Object{negJob()},
+			poll:    300 * time.Millisecond,
+			maxGap:  50 * time.Millisecond,
+			wantErr: "more than the 50ms limit",
 		},
 	}
 
@@ -241,22 +315,56 @@ func TestObserveNegativeJob(t *testing.T) {
 			if tt.setup != nil {
 				tt.setup(c)
 			}
-			observations, err := observeNegativeJob(context.Background(), c, ns, jobName, window, poll)
-			if tt.wantErr == "" {
+			p, g := poll, maxGap
+			if tt.poll != 0 {
+				p = tt.poll
+			}
+			if tt.maxGap != 0 {
+				g = tt.maxGap
+			}
+			observations, err := observeNegativeJob(context.Background(), c, ns, jobName, window, p, g)
+			if tt.verify != nil {
+				tt.verify(t)
+			}
+			switch {
+			case tt.wantForbidden:
+				if !apierrors.IsForbidden(err) {
+					t.Fatalf("expected the Forbidden error itself, got %v after %d observations", err, observations)
+				}
+			case tt.wantErr == "":
 				if err != nil {
 					t.Fatalf("unexpected error: %v", err)
 				}
 				if observations == 0 {
 					t.Fatalf("expected at least one successful observation")
 				}
-				return
-			}
-			if err == nil {
+			case err == nil:
 				t.Fatalf("expected error containing %q, got nil after %d observations", tt.wantErr, observations)
-			}
-			if !strings.Contains(err.Error(), tt.wantErr) {
+			case !strings.Contains(err.Error(), tt.wantErr):
 				t.Fatalf("error %q does not contain %q", err, tt.wantErr)
 			}
 		})
+	}
+}
+
+func TestObserveNegativeJobParentCancelled(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	c := kubefake.NewClientset(&batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: "neg-job", Namespace: "gang"}})
+	var calls atomic.Int32
+	c.PrependReactor("list", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+		// Cancel the caller's context once one observation has been counted.
+		if calls.Add(1) == 2 {
+			cancel()
+		}
+		return false, nil, nil
+	})
+
+	observations, err := observeNegativeJob(ctx, c, "gang", "neg-job", 30*time.Second, 10*time.Millisecond, time.Second)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled after %d observations, got %v", observations, err)
+	}
+	if observations == 0 {
+		t.Fatalf("expected the cancel to come after a successful observation")
 	}
 }
