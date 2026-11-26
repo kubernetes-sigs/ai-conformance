@@ -221,13 +221,33 @@ func verifyJobComplete(ctx context.Context, t *testing.T, clientset kubernetes.I
 
 func verifyJobSuspendedOrPending(ctx context.Context, t *testing.T, clientset kubernetes.Interface, namespace, jobName string) {
 	verificationWindow := *gangNegativeWindow
-	pollInterval := 1 * time.Second
 	t.Logf("Verifying negative job %s remains suspended or pending without partial pods for %v...", jobName, verificationWindow)
 
-	err := wait.PollUntilContextTimeout(ctx, pollInterval, verificationWindow, true, func(ctx context.Context) (bool, error) {
+	observations, err := observeNegativeJob(ctx, clientset, namespace, jobName, verificationWindow, 1*time.Second)
+	if err != nil {
+		t.Fatalf("Failed to verify negative job: %v", err)
+	}
+	t.Logf("Negative job %s remained suspended or pending with 0 bound pods in %d successful observations during the %v verification window.", jobName, observations, verificationWindow)
+}
+
+// observeNegativeJob polls the Job and its Pods for the whole window and
+// returns the number of polls in which both reads succeeded and no Pod was
+// bound or Running.
+// A poll whose Job Get or Pod List fails is not an observation.
+// A retryable API error, or an error caused by the window ending (such as the
+// client rate limiter refusing a request near the deadline, #84), skips the
+// poll.
+// Any other API error fails the check.
+// If the window ends with no successful observation, it returns an error
+// that includes the last API error.
+func observeNegativeJob(ctx context.Context, clientset kubernetes.Interface, namespace, jobName string, window, pollInterval time.Duration) (int, error) {
+	observations := 0
+	var lastAPIError error
+	err := wait.PollUntilContextTimeout(ctx, pollInterval, window, true, func(ctx context.Context) (bool, error) {
 		job, err := clientset.BatchV1().Jobs(namespace).Get(ctx, jobName, metav1.GetOptions{})
 		if err != nil {
-			return false, err
+			lastAPIError = err
+			return false, skipOrFailPoll(ctx, err)
 		}
 
 		isSuspended := job.Spec.Suspend != nil && *job.Spec.Suspend
@@ -239,7 +259,8 @@ func verifyJobSuspendedOrPending(ctx context.Context, t *testing.T, clientset ku
 			LabelSelector: "job-name=" + jobName,
 		})
 		if err != nil {
-			return false, err
+			lastAPIError = err
+			return false, skipOrFailPoll(ctx, err)
 		}
 
 		for _, pod := range pods.Items {
@@ -248,19 +269,34 @@ func verifyJobSuspendedOrPending(ctx context.Context, t *testing.T, clientset ku
 			}
 		}
 
+		observations++
 		// Continue polling - we want to observe the entire verification window
 		return false, nil
 	})
 
-	if err != nil {
-		if errors.Is(err, context.DeadlineExceeded) || strings.Contains(err.Error(), "timed out") || strings.Contains(err.Error(), "context deadline") {
-			t.Logf("Negative job %s successfully remained suspended or pending with 0 bound pods throughout the %v verification window.", jobName, verificationWindow)
-		} else {
-			t.Fatalf("Failed to verify negative job: %v", err)
-		}
-	} else {
-		t.Fatalf("Unexpected success from polling loop")
+	switch {
+	case err == nil:
+		return observations, errors.New("unexpected success from polling loop")
+	case !wait.Interrupted(err):
+		return observations, err
+	case observations == 0:
+		return 0, fmt.Errorf("no successful observation of negative job %s during the %v verification window%s", jobName, window, lastAPIErrorSuffix(lastAPIError))
+	default:
+		return observations, nil
 	}
+}
+
+// skipOrFailPoll returns nil for an error that should only skip the poll,
+// and the error itself otherwise.
+func skipOrFailPoll(ctx context.Context, err error) error {
+	if isRetryableAPIError(err) ||
+		ctx.Err() != nil ||
+		errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, context.Canceled) ||
+		strings.Contains(err.Error(), "would exceed context deadline") {
+		return nil
+	}
+	return err
 }
 
 func buildResourceList(cpuReq, memReq string) corev1.ResourceList {
