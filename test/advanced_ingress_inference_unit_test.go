@@ -191,19 +191,11 @@ func TestGAIEProbeScript(t *testing.T) {
 	for _, want := range []string{
 		"GAIE_TEST: PASS", "GAIE_TEST: FAIL", "GAIE_TEST: DONE",
 		"GATEWAY_URL", "BACKEND_0_IP", "BACKEND_1_IP",
-		"test-epp-endpoint-selection", "GAIE_ROUTING_OK",
+		"test-epp-endpoint-selection",
 	} {
 		if !strings.Contains(gaieProbeScript, want) {
-			// GAIE_ROUTING_OK is from the backend, not the probe
-			if want == "GAIE_ROUTING_OK" {
-				continue
-			}
 			t.Errorf("gaieProbeScript missing expected string %q", want)
 		}
-	}
-	// verify warmup loop and selection header are present
-	if !strings.Contains(gaieProbeScript, "test-epp-endpoint-selection") {
-		t.Error("gaieProbeScript missing endpoint selection header")
 	}
 }
 

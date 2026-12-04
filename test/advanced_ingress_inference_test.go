@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"net"
 	"strconv"
-	"strings"
 	"testing"
 	"time"
 
@@ -52,6 +51,7 @@ var (
 	gaieHTTPRouteGVR = schema.GroupVersionResource{Group: gaieGatewayGroup, Version: "v1", Resource: "httproutes"}
 
 	errGAIENotInstalled = errors.New("gateway API inference extension CRDs not installed")
+	errProbeFailed      = errors.New("probe pod failed (exit non-zero)")
 )
 
 var (
@@ -242,7 +242,7 @@ func TestAdvancedInferenceIngress(t *testing.T) {
 	deadline := time.Now().Add(budget)
 
 	namespace := randomNamespaceName("gaie-conformance")
-	if _, err := clientset.CoreV1().Namespaces().Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespace}}, metav1.CreateOptions{}); err != nil && !apierrors.IsAlreadyExists(err) {
+	if _, err := clientset.CoreV1().Namespaces().Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespace}}, metav1.CreateOptions{}); err != nil {
 		t.Fatalf("Failed to create namespace %s: %v", namespace, err)
 	}
 	t.Cleanup(func() {
@@ -307,11 +307,6 @@ func TestAdvancedInferenceIngress(t *testing.T) {
 	backend0IP := backends[gaieBackend0Name].Status.PodIP
 	backend1IP := backends[gaieBackend1Name].Status.PodIP
 	t.Logf("Backend pods running: %s=%s %s=%s", gaieBackend0Name, backend0IP, gaieBackend1Name, backend1IP)
-
-	t.Run("InferenceExtensionInstalled", func(t *testing.T) {
-		t.Logf("PASS: %s/v1 (InferencePool) and %s/v1 (Gateway, HTTPRoute) APIs are present",
-			gaieInferenceGroup, gaieGatewayGroup)
-	})
 
 	var gatewayAddress string
 	t.Run("GatewayReadiness", func(t *testing.T) {
@@ -412,7 +407,6 @@ func buildGAIEEPP(ns, poolName, image string) (*corev1.ServiceAccount, *rbacv1.R
 		Rules: []rbacv1.PolicyRule{
 			{APIGroups: []string{""}, Resources: []string{"pods"}, Verbs: []string{"get", "list", "watch"}},
 			{APIGroups: []string{gaieInferenceGroup}, Resources: []string{"inferencepools"}, Verbs: []string{"get", "list", "watch"}},
-			{APIGroups: []string{gaieInferenceGroup}, Resources: []string{"inferencepools/status"}, Verbs: []string{"get", "update", "patch"}},
 		},
 	}
 	rb := &rbacv1.RoleBinding{
@@ -420,6 +414,7 @@ func buildGAIEEPP(ns, poolName, image string) (*corev1.ServiceAccount, *rbacv1.R
 		RoleRef:    rbacv1.RoleRef{APIGroup: "rbac.authorization.k8s.io", Kind: "Role", Name: gaieEPPName},
 		Subjects:   []rbacv1.Subject{{Kind: "ServiceAccount", Name: gaieEPPName, Namespace: ns}},
 	}
+	eppHealthSvc := "inference-extension"
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      gaieEPPName,
@@ -439,7 +434,7 @@ func buildGAIEEPP(ns, poolName, image string) (*corev1.ServiceAccount, *rbacv1.R
 					{Name: "health", ContainerPort: gaieEPPHealthPort},
 				},
 				ReadinessProbe: &corev1.Probe{
-					ProbeHandler:  corev1.ProbeHandler{GRPC: &corev1.GRPCAction{Port: gaieEPPHealthPort}},
+					ProbeHandler:  corev1.ProbeHandler{GRPC: &corev1.GRPCAction{Port: gaieEPPHealthPort, Service: &eppHealthSvc}},
 					PeriodSeconds: 2,
 				},
 				Resources: corev1.ResourceRequirements{
@@ -699,11 +694,11 @@ func runGAIEProbe(ctx context.Context, t *testing.T, c kubernetes.Interface, ns,
 		}
 		logs = string(raw)
 		if pod.Status.Phase == corev1.PodFailed {
-			return true, fmt.Errorf("probe pod failed (exit non-zero). Logs:\n%s", logs)
+			return true, fmt.Errorf("%w. Logs:\n%s", errProbeFailed, logs)
 		}
 		return true, nil
 	})
-	if err != nil && strings.Contains(err.Error(), "probe pod failed") {
+	if err != nil && errors.Is(err, errProbeFailed) {
 		return logs, err
 	}
 	if err != nil {
