@@ -45,6 +45,8 @@ GAIE's [official conformance suite](https://github.com/kubernetes-sigs/gateway-a
 
 The test is **skipped by default** when `-gaie-gateway-class` is not set. See [`test/README.md`](../../test/README.md#advanced-inference-ingress) for run instructions and flag details.
 
+**Note:** This test covers the endpoint-picker routing contract as a conformance-level check. It is a subset of the full GAIE conformance surface; passing it satisfies the KAR-0011 requirement in the AI conformance programme but does not replace the upstream [GAIE conformance suite](https://github.com/kubernetes-sigs/gateway-api-inference-extension/tree/main/conformance).
+
 ## Implementation History
 
 2026-02-19: KAR created
