@@ -378,20 +378,22 @@ func observeNegativeJob(ctx context.Context, clientset kubernetes.Interface, nam
 // finish before the deadline.
 // Errors are classified by their content, not by whether the context has
 // ended, so a permanent error returned near the deadline still fails.
-// A status error from the API server is never matched by message, so a
-// permanent one whose text happens to contain the rate limiter's phrase
-// still fails.
+// A status error from the API server is classified by its status alone, so a
+// permanent one whose message happens to contain a transport or rate limiter
+// phrase still fails.
 // A cancelled caller is not skipped here; the poll ends and the caller's
 // context error is reported.
 func isSkippablePollError(err error) bool {
-	if isRetryableAPIError(err) {
-		return true
-	}
 	var status apierrors.APIStatus
 	if errors.As(err, &status) {
-		return false
+		return apierrors.IsTimeout(err) ||
+			apierrors.IsServerTimeout(err) ||
+			apierrors.IsTooManyRequests(err) ||
+			apierrors.IsServiceUnavailable(err) ||
+			apierrors.IsInternalError(err)
 	}
-	return strings.Contains(err.Error(), "would exceed context deadline")
+	return isRetryableAPIError(err) ||
+		strings.Contains(err.Error(), "would exceed context deadline")
 }
 
 func buildResourceList(cpuReq, memReq string) corev1.ResourceList {

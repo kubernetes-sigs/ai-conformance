@@ -164,6 +164,24 @@ func TestObserveNegativeJob(t *testing.T) {
 	forbidden := apierrors.NewForbidden(schema.GroupResource{Resource: "pods"}, "", errors.New("denied"))
 	unavailable := apierrors.NewServiceUnavailable("apiserver is shutting down")
 	var rateLimitedCalls atomic.Int32
+	runningPod := func() *corev1.Pod {
+		p := jobPod("")
+		p.Status.Phase = corev1.PodRunning
+		return p
+	}
+	// forbiddenOnThirdList returns a Forbidden status whose message contains
+	// phrase from the third Pod List.
+	forbiddenOnThirdList := func(phrase string) func(*kubefake.Clientset) {
+		return func(c *kubefake.Clientset) {
+			var calls atomic.Int32
+			c.PrependReactor("list", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+				if calls.Add(1) == 3 {
+					return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "pods"}, "", errors.New(phrase))
+				}
+				return false, nil, nil
+			})
+		}
+	}
 	errPlain := errors.New("object has no kind")
 
 	tests := []struct {
@@ -371,6 +389,23 @@ func TestObserveNegativeJob(t *testing.T) {
 				})
 			},
 			wantIs: errPlain,
+		},
+		{
+			name:    "running pod without a node fails as partial scheduling",
+			objects: []runtime.Object{negJob(), runningPod()},
+			wantErr: "partial scheduling detected",
+		},
+		{
+			name:          "forbidden error mentioning a connection reset fails",
+			objects:       []runtime.Object{negJob()},
+			setup:         forbiddenOnThirdList("connection reset by peer"),
+			wantForbidden: true,
+		},
+		{
+			name:          "forbidden error mentioning a lost http2 connection fails",
+			objects:       []runtime.Object{negJob()},
+			setup:         forbiddenOnThirdList("http2: client connection lost"),
+			wantForbidden: true,
 		},
 		{
 			name:    "forbidden error mentioning the rate limiter phrase fails",
@@ -702,31 +737,82 @@ func TestVerifyJobSuspendedOrPending(t *testing.T) {
 }
 
 func TestObserveNegativeJobLogsStalledRead(t *testing.T) {
+	for _, tc := range []struct{ verb, resource, read string }{
+		{verb: "get", resource: "jobs", read: "job get"},
+		{verb: "list", resource: "pods", read: "pod list"},
+	} {
+		t.Run(tc.read, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				c := kubefake.NewClientset(&batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: "neg-job", Namespace: "gang"}})
+				var calls atomic.Int32
+				c.PrependReactor(tc.verb, tc.resource, func(k8stesting.Action) (bool, runtime.Object, error) {
+					// The second read stalls for 3.5 poll intervals, within
+					// the gap limit.
+					if calls.Add(1) == 2 {
+						time.Sleep(350 * time.Millisecond)
+					}
+					return false, nil, nil
+				})
+				var logs []string
+				logf := func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) }
+
+				observations, err := observeNegativeJob(context.Background(), c, "gang", "neg-job", 600*time.Millisecond, 100*time.Millisecond, time.Second, logf)
+				if err != nil {
+					t.Fatalf("unexpected error after %d observations: %v", observations, err)
+				}
+				var want []string
+				for _, after := range []string{"100ms", "200ms", "300ms"} {
+					want = append(want, "Negative job neg-job: "+tc.read+" still running after "+after+" (limit 1s since the last successful observation)")
+				}
+				if strings.Join(logs, "\n") != strings.Join(want, "\n") {
+					t.Fatalf("got logs %q, want %q", logs, want)
+				}
+			})
+		})
+	}
+}
+
+func TestObserveNegativeJobWaitsForStalledReadLog(t *testing.T) {
+	// A progress log still being written when the read returns finishes
+	// before polling goes on, so no log comes after the check returns.
 	synctest.Test(t, func(t *testing.T) {
 		c := kubefake.NewClientset(&batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: "neg-job", Namespace: "gang"}})
 		var calls atomic.Int32
 		c.PrependReactor("list", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
-			// The second read stalls for 3.5 poll intervals, within the gap
-			// limit.
 			if calls.Add(1) == 2 {
-				time.Sleep(350 * time.Millisecond)
+				time.Sleep(150 * time.Millisecond)
 			}
 			return false, nil, nil
 		})
-		var logs []string
-		logf := func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) }
+		release := make(chan struct{})
+		var progressLogs atomic.Int32
+		logf := func(format string, args ...any) {
+			if strings.Contains(format, "still running") && progressLogs.Add(1) == 1 {
+				// Hold the first progress log until the test releases it.
+				<-release
+			}
+		}
 
-		observations, err := observeNegativeJob(context.Background(), c, "gang", "neg-job", 600*time.Millisecond, 100*time.Millisecond, time.Second, logf)
-		if err != nil {
-			t.Fatalf("unexpected error after %d observations: %v", observations, err)
+		finished := make(chan struct{})
+		go func() {
+			defer close(finished)
+			if _, err := observeNegativeJob(context.Background(), c, "gang", "neg-job", 300*time.Millisecond, 100*time.Millisecond, time.Second, logf); err != nil {
+				t.Errorf("unexpected error: %v", err)
+			}
+		}()
+		// Without the wait for the log, the check would end with the 300ms
+		// window.
+		time.Sleep(400 * time.Millisecond)
+		synctest.Wait()
+		select {
+		case <-finished:
+			t.Fatalf("check returned while a progress log was still being written")
+		default:
 		}
-		want := []string{
-			"Negative job neg-job: pod list still running after 100ms (limit 1s since the last successful observation)",
-			"Negative job neg-job: pod list still running after 200ms (limit 1s since the last successful observation)",
-			"Negative job neg-job: pod list still running after 300ms (limit 1s since the last successful observation)",
+		if got := calls.Load(); got != 2 {
+			t.Fatalf("pod list called %d times while the progress log was held, want 2", got)
 		}
-		if strings.Join(logs, "\n") != strings.Join(want, "\n") {
-			t.Fatalf("got logs %q, want %q", logs, want)
-		}
+		close(release)
+		<-finished
 	})
 }
