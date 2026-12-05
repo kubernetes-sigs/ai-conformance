@@ -224,13 +224,20 @@ func verifyJobSuspendedOrPending(ctx context.Context, t *testing.T, clientset ku
 	pollInterval := 1 * time.Second
 	t.Logf("Verifying negative job %s remains suspended or pending without partial pods for %v...", jobName, verificationWindow)
 
-	// Two failed polls in a row are tolerated, a third fails the check.
-	maxGap := 3 * pollInterval
-	observations, err := observeNegativeJob(ctx, clientset, namespace, jobName, verificationWindow, pollInterval, maxGap)
+	observations, err := observeNegativeJob(ctx, clientset, namespace, jobName, verificationWindow, pollInterval, negativeMaxGap(pollInterval))
 	if err != nil {
 		t.Fatalf("Failed to verify negative job: %v", err)
 	}
 	t.Logf("Negative job %s remained suspended or pending with 0 bound pods in %d successful observations during the %v verification window.", jobName, observations, verificationWindow)
+}
+
+// negativeMaxGap returns the longest time the negative check may go without a
+// successful observation.
+// Two failed polls in a row are tolerated.
+// The extra half interval leaves room for request latency, so a poll that
+// recovers after two failures is not counted as a gap.
+func negativeMaxGap(pollInterval time.Duration) time.Duration {
+	return 3*pollInterval + pollInterval/2
 }
 
 // observeNegativeJob polls the Job and its Pods for the whole window and
@@ -242,8 +249,9 @@ func verifyJobSuspendedOrPending(ctx context.Context, t *testing.T, clientset ku
 // poll.
 // Any other API error fails the check.
 // The check also fails if more than maxGap passes without a successful
-// observation, counted from the start and checked on each failed poll and at
-// the end of the window, so an outage cannot hide partial scheduling.
+// observation, counted from the start and checked on every poll and at the
+// end of the window, so an outage or a stalled request cannot hide partial
+// scheduling.
 // It fails if the window ends with no successful observation, and if ctx is
 // cancelled before the window ends.
 func observeNegativeJob(ctx context.Context, clientset kubernetes.Interface, namespace, jobName string, window, pollInterval, maxGap time.Duration) (int, error) {
@@ -251,6 +259,11 @@ func observeNegativeJob(ctx context.Context, clientset kubernetes.Interface, nam
 	lastObservation := time.Now()
 	var lastAPIError error
 	gapError := func() error {
+		// A cancelled caller is reported as cancellation after the poll ends,
+		// not as a gap.
+		if ctx.Err() != nil {
+			return nil
+		}
 		if gap := time.Since(lastObservation); gap > maxGap {
 			return fmt.Errorf("no successful observation of negative job %s for %v, more than the %v limit%s", jobName, gap.Round(time.Millisecond), maxGap, lastAPIErrorSuffix(lastAPIError))
 		}
@@ -288,6 +301,11 @@ func observeNegativeJob(ctx context.Context, clientset kubernetes.Interface, nam
 			}
 		}
 
+		// A read that stalled past maxGap and then succeeded does not cover the
+		// time it was stalled.
+		if err := gapError(); err != nil {
+			return false, err
+		}
 		observations++
 		lastObservation = time.Now()
 		// Continue polling - we want to observe the entire verification window

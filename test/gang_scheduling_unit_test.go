@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	batchv1 "k8s.io/api/batch/v1"
@@ -301,6 +302,20 @@ func TestObserveNegativeJob(t *testing.T) {
 			wantErr: "more than the 100ms limit",
 		},
 		{
+			name:    "pod list stalling past the gap limit and then succeeding fails",
+			objects: []runtime.Object{negJob()},
+			setup: func(c *kubefake.Clientset) {
+				var calls atomic.Int32
+				c.PrependReactor("list", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+					if calls.Add(1) == 2 {
+						time.Sleep(150 * time.Millisecond)
+					}
+					return false, nil, nil
+				})
+			},
+			wantErr: "more than the 100ms limit",
+		},
+		{
 			name:    "window ending long after the last observation fails",
 			objects: []runtime.Object{negJob()},
 			poll:    300 * time.Millisecond,
@@ -367,4 +382,57 @@ func TestObserveNegativeJobParentCancelled(t *testing.T) {
 	if observations == 0 {
 		t.Fatalf("expected the cancel to come after a successful observation")
 	}
+}
+
+func TestObserveNegativeJobParentCancelledDuringStalledRequest(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	c := kubefake.NewClientset(&batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: "neg-job", Namespace: "gang"}})
+	var calls atomic.Int32
+	c.PrependReactor("list", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+		// After one observation, stall past maxGap, then return the
+		// cancellation the client would report.
+		if calls.Add(1) == 2 {
+			time.Sleep(150 * time.Millisecond)
+			cancel()
+			return true, nil, context.Canceled
+		}
+		return false, nil, nil
+	})
+
+	observations, err := observeNegativeJob(ctx, c, "gang", "neg-job", 30*time.Second, 10*time.Millisecond, 100*time.Millisecond)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled after %d observations, got %v", observations, err)
+	}
+	if observations != 1 {
+		t.Fatalf("observations = %d, want 1", observations)
+	}
+}
+
+func TestObserveNegativeJobRecoversAfterTwoSlowFailedPolls(t *testing.T) {
+	// synctest's fake clock makes the poll timing exact, so CI load cannot
+	// move a poll past the gap limit.
+	synctest.Test(t, func(t *testing.T) {
+		poll := 100 * time.Millisecond
+		maxGap := negativeMaxGap(poll)
+		c := kubefake.NewClientset(&batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: "neg-job", Namespace: "gang"}})
+		unavailable := apierrors.NewServiceUnavailable("unavailable")
+		var calls atomic.Int32
+		c.PrependReactor("list", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+			// The second and third reads fail, and the read that recovers
+			// takes 40ms, so it ends 340ms after the first observation.
+			switch calls.Add(1) {
+			case 2, 3:
+				return true, nil, unavailable
+			case 4:
+				time.Sleep(40 * time.Millisecond)
+			}
+			return false, nil, nil
+		})
+
+		observations, err := observeNegativeJob(context.Background(), c, "gang", "neg-job", 600*time.Millisecond, poll, maxGap)
+		if err != nil {
+			t.Fatalf("expected recovery after two failed polls to pass, got %v after %d observations", err, observations)
+		}
+	})
 }
