@@ -219,12 +219,12 @@ func verifyJobComplete(ctx context.Context, t *testing.T, clientset kubernetes.I
 	t.Logf("Positive job %s completed with %d pods verified", jobName, len(pods.Items))
 }
 
-func verifyJobSuspendedOrPending(ctx context.Context, t *testing.T, clientset kubernetes.Interface, namespace, jobName string) {
+func verifyJobSuspendedOrPending(ctx context.Context, t testing.TB, clientset kubernetes.Interface, namespace, jobName string) {
 	verificationWindow := *gangNegativeWindow
 	pollInterval := 1 * time.Second
 	t.Logf("Verifying negative job %s remains suspended or pending without partial pods for %v...", jobName, verificationWindow)
 
-	observations, err := observeNegativeJob(ctx, clientset, namespace, jobName, verificationWindow, pollInterval, negativeMaxGap(pollInterval))
+	observations, err := observeNegativeJob(ctx, clientset, namespace, jobName, verificationWindow, pollInterval, negativeMaxGap(pollInterval), t.Logf)
 	if err != nil {
 		t.Fatalf("Failed to verify negative job: %v", err)
 	}
@@ -253,8 +253,10 @@ func negativeMaxGap(pollInterval time.Duration) time.Duration {
 // end of the window, so an outage or a stalled request cannot hide partial
 // scheduling.
 // It fails if the window ends with no successful observation, and if ctx is
-// cancelled before the window ends.
-func observeNegativeJob(ctx context.Context, clientset kubernetes.Interface, namespace, jobName string, window, pollInterval, maxGap time.Duration) (int, error) {
+// cancelled or reaches its deadline before the window ends.
+// Each skipped poll is logged through logf with the time since the last
+// successful observation, so a slow failure is visible before it ends.
+func observeNegativeJob(ctx context.Context, clientset kubernetes.Interface, namespace, jobName string, window, pollInterval, maxGap time.Duration, logf func(format string, args ...any)) (int, error) {
 	observations := 0
 	lastObservation := time.Now()
 	var lastAPIError error
@@ -274,7 +276,11 @@ func observeNegativeJob(ctx context.Context, clientset kubernetes.Interface, nam
 		if !isSkippablePollError(err) {
 			return err
 		}
-		return gapError()
+		if err := gapError(); err != nil {
+			return err
+		}
+		logf("Negative job %s: poll failed %v after the last successful observation (limit %v), retrying: %v", jobName, time.Since(lastObservation).Round(time.Millisecond), maxGap, err)
+		return nil
 	}
 
 	err := wait.PollUntilContextTimeout(ctx, pollInterval, window, true, func(ctx context.Context) (bool, error) {
@@ -312,9 +318,8 @@ func observeNegativeJob(ctx context.Context, clientset kubernetes.Interface, nam
 		return false, nil
 	})
 
+	// The poll function never reports done, so err is never nil.
 	switch {
-	case err == nil:
-		return observations, errors.New("unexpected success from polling loop")
 	case !wait.Interrupted(err):
 		return observations, err
 	case ctx.Err() != nil:
@@ -328,14 +333,25 @@ func observeNegativeJob(ctx context.Context, clientset kubernetes.Interface, nam
 }
 
 // isSkippablePollError reports whether err should only skip the poll: a
-// retryable API error, or an error caused by the request's context ending.
+// retryable API error, a timeout (including the request's context reaching
+// its deadline), or the client rate limiter refusing a request that would not
+// finish before the deadline.
 // Errors are classified by their content, not by whether the context has
 // ended, so a permanent error returned near the deadline still fails.
+// A status error from the API server is never matched by message, so a
+// permanent one whose text happens to contain the rate limiter's phrase
+// still fails.
+// A cancelled caller is not skipped here; the poll ends and the caller's
+// context error is reported.
 func isSkippablePollError(err error) bool {
-	return isRetryableAPIError(err) ||
-		errors.Is(err, context.DeadlineExceeded) ||
-		errors.Is(err, context.Canceled) ||
-		strings.Contains(err.Error(), "would exceed context deadline")
+	if isRetryableAPIError(err) {
+		return true
+	}
+	var status apierrors.APIStatus
+	if errors.As(err, &status) {
+		return false
+	}
+	return strings.Contains(err.Error(), "would exceed context deadline")
 }
 
 func buildResourceList(cpuReq, memReq string) corev1.ResourceList {
