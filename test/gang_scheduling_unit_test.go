@@ -164,6 +164,7 @@ func TestObserveNegativeJob(t *testing.T) {
 	forbidden := apierrors.NewForbidden(schema.GroupResource{Resource: "pods"}, "", errors.New("denied"))
 	unavailable := apierrors.NewServiceUnavailable("apiserver is shutting down")
 	var rateLimitedCalls atomic.Int32
+	errPlain := errors.New("object has no kind")
 
 	tests := []struct {
 		name          string
@@ -172,6 +173,7 @@ func TestObserveNegativeJob(t *testing.T) {
 		poll, maxGap  time.Duration
 		wantErr       string
 		wantForbidden bool
+		wantIs        error
 		verify        func(*testing.T)
 	}{
 		{
@@ -327,6 +329,50 @@ func TestObserveNegativeJob(t *testing.T) {
 			wantErr: "for 400ms, more than the 50ms limit",
 		},
 		{
+			// A cancellation that does not come from the caller is a failed
+			// read, not the end of the window.
+			name:    "job get cancelled while the caller is live fails",
+			objects: []runtime.Object{negJob()},
+			setup: func(c *kubefake.Clientset) {
+				var calls atomic.Int32
+				c.PrependReactor("get", "jobs", func(k8stesting.Action) (bool, runtime.Object, error) {
+					if calls.Add(1) == 3 {
+						return true, nil, context.Canceled
+					}
+					return false, nil, nil
+				})
+			},
+			wantIs: context.Canceled,
+		},
+		{
+			name:    "pod list cancelled while the caller is live fails",
+			objects: []runtime.Object{negJob()},
+			setup: func(c *kubefake.Clientset) {
+				var calls atomic.Int32
+				c.PrependReactor("list", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+					if calls.Add(1) == 3 {
+						return true, nil, context.Canceled
+					}
+					return false, nil, nil
+				})
+			},
+			wantIs: context.Canceled,
+		},
+		{
+			name:    "error that is neither a status nor a timeout fails",
+			objects: []runtime.Object{negJob()},
+			setup: func(c *kubefake.Clientset) {
+				var calls atomic.Int32
+				c.PrependReactor("list", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+					if calls.Add(1) == 3 {
+						return true, nil, errPlain
+					}
+					return false, nil, nil
+				})
+			},
+			wantIs: errPlain,
+		},
+		{
 			name:    "forbidden error mentioning the rate limiter phrase fails",
 			objects: []runtime.Object{negJob()},
 			setup: func(c *kubefake.Clientset) {
@@ -363,6 +409,13 @@ func TestObserveNegativeJob(t *testing.T) {
 					tt.verify(t)
 				}
 				switch {
+				case tt.wantIs != nil:
+					if !errors.Is(err, tt.wantIs) || strings.Contains(err.Error(), "stopped before") {
+						t.Fatalf("expected the read error %v itself, got %v after %d observations", tt.wantIs, err, observations)
+					}
+					if observations != 2 {
+						t.Fatalf("observations = %d, want 2 (the check stops at the failed read)", observations)
+					}
 				case tt.wantForbidden:
 					if !apierrors.IsForbidden(err) {
 						t.Fatalf("expected the Forbidden error itself, got %v after %d observations", err, observations)
@@ -409,15 +462,18 @@ func TestObserveNegativeJobParentCancelled(t *testing.T) {
 func TestObserveNegativeJobParentCancelledDuringStalledRequest(t *testing.T) {
 	// After one observation, a read stalls past maxGap while the caller
 	// cancels.
-	// Whatever the read returns, the result is the cancellation, not a gap.
+	// The result is the cancellation, not a gap, unless the read returns a
+	// permanent error.
 	for _, tc := range []struct {
 		name             string
 		err              error
 		wantObservations int
+		wantForbidden    bool
 	}{
 		{name: "read returns the cancellation", err: context.Canceled, wantObservations: 1},
 		{name: "read returns a retryable error", err: apierrors.NewServiceUnavailable("unavailable"), wantObservations: 1},
 		{name: "read succeeds", wantObservations: 2},
+		{name: "read returns a permanent error", err: apierrors.NewForbidden(schema.GroupResource{Resource: "pods"}, "", errors.New("denied")), wantObservations: 1, wantForbidden: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -437,7 +493,11 @@ func TestObserveNegativeJobParentCancelledDuringStalledRequest(t *testing.T) {
 				})
 
 				observations, err := observeNegativeJob(ctx, c, "gang", "neg-job", 30*time.Second, 10*time.Millisecond, 100*time.Millisecond, t.Logf)
-				if !errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), "stopped before the 30s window ended") {
+				if tc.wantForbidden {
+					if !apierrors.IsForbidden(err) {
+						t.Fatalf("expected the Forbidden error itself, got %v", err)
+					}
+				} else if !errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), "stopped before the 30s window ended") {
 					t.Fatalf("expected the cancellation after %d observations, got %v", observations, err)
 				}
 				if observations != tc.wantObservations {
@@ -586,14 +646,16 @@ func TestVerifyJobSuspendedOrPending(t *testing.T) {
 		}
 	}
 	original := *gangNegativeWindow
-	// Polls at 0s, 1s and 2s fall inside the window.
-	*gangNegativeWindow = 2500 * time.Millisecond
 	t.Cleanup(func() { *gangNegativeWindow = original })
 
-	run := func(t *testing.T, objects ...runtime.Object) *recordingTB {
+	run := func(t *testing.T, window time.Duration, setup func(*kubefake.Clientset), objects ...runtime.Object) *recordingTB {
+		*gangNegativeWindow = window
 		r := &recordingTB{}
 		synctest.Test(t, func(t *testing.T) {
 			c := kubefake.NewClientset(objects...)
+			if setup != nil {
+				setup(c)
+			}
 			done := make(chan struct{})
 			go func() {
 				defer close(done)
@@ -605,7 +667,8 @@ func TestVerifyJobSuspendedOrPending(t *testing.T) {
 	}
 
 	t.Run("pending job reports the observation count", func(t *testing.T) {
-		r := run(t, job.DeepCopy(), pod(""))
+		// Polls at 0s, 1s and 2s fall inside the window.
+		r := run(t, 2500*time.Millisecond, nil, job.DeepCopy(), pod(""))
 		if r.fatal != "" {
 			t.Fatalf("unexpected failure: %s", r.fatal)
 		}
@@ -614,9 +677,56 @@ func TestVerifyJobSuspendedOrPending(t *testing.T) {
 		}
 	})
 	t.Run("bound pod fails the test", func(t *testing.T) {
-		r := run(t, job.DeepCopy(), pod("node-1"))
+		r := run(t, 2500*time.Millisecond, nil, job.DeepCopy(), pod("node-1"))
 		if !strings.Contains(r.fatal, "Failed to verify negative job") || !strings.Contains(r.fatal, "partial scheduling detected") {
 			t.Fatalf("expected a fatal partial scheduling failure, got %q", r.fatal)
+		}
+	})
+	t.Run("outage past the production gap limit fails the test", func(t *testing.T) {
+		// After the first observation, every read fails, so the poll at 4s
+		// is the first one past the 3.5s limit.
+		failAfterFirst := func(c *kubefake.Clientset) {
+			var calls atomic.Int32
+			c.PrependReactor("list", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+				if calls.Add(1) > 1 {
+					return true, nil, apierrors.NewServiceUnavailable("unavailable")
+				}
+				return false, nil, nil
+			})
+		}
+		r := run(t, 30*time.Second, failAfterFirst, job.DeepCopy(), pod(""))
+		if !strings.Contains(r.fatal, "for 4s, more than the 3.5s limit") {
+			t.Fatalf("expected a fatal gap failure at 4s, got %q", r.fatal)
+		}
+	})
+}
+
+func TestObserveNegativeJobLogsStalledRead(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := kubefake.NewClientset(&batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: "neg-job", Namespace: "gang"}})
+		var calls atomic.Int32
+		c.PrependReactor("list", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+			// The second read stalls for 3.5 poll intervals, within the gap
+			// limit.
+			if calls.Add(1) == 2 {
+				time.Sleep(350 * time.Millisecond)
+			}
+			return false, nil, nil
+		})
+		var logs []string
+		logf := func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) }
+
+		observations, err := observeNegativeJob(context.Background(), c, "gang", "neg-job", 600*time.Millisecond, 100*time.Millisecond, time.Second, logf)
+		if err != nil {
+			t.Fatalf("unexpected error after %d observations: %v", observations, err)
+		}
+		want := []string{
+			"Negative job neg-job: pod list still running after 100ms (limit 1s since the last successful observation)",
+			"Negative job neg-job: pod list still running after 200ms (limit 1s since the last successful observation)",
+			"Negative job neg-job: pod list still running after 300ms (limit 1s since the last successful observation)",
+		}
+		if strings.Join(logs, "\n") != strings.Join(want, "\n") {
+			t.Fatalf("got logs %q, want %q", logs, want)
 		}
 	})
 }

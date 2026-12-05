@@ -247,7 +247,8 @@ func negativeMaxGap(pollInterval time.Duration) time.Duration {
 // A retryable API error, or an error caused by the window ending (such as the
 // client rate limiter refusing a request near the deadline, #84), skips the
 // poll.
-// Any other API error fails the check.
+// Any other error from a read fails the check, including a cancellation that
+// did not come from ctx.
 // The check also fails if more than maxGap passes without a successful
 // observation, counted from the start and checked on every poll and at the
 // end of the window, so an outage or a stalled request cannot hide partial
@@ -255,7 +256,8 @@ func negativeMaxGap(pollInterval time.Duration) time.Duration {
 // It fails if the window ends with no successful observation, and if ctx is
 // cancelled or reaches its deadline before the window ends.
 // Each skipped poll is logged through logf with the time since the last
-// successful observation, so a slow failure is visible before it ends.
+// successful observation, and a read still running after a poll interval is
+// logged every interval, so a slow failure is visible before it ends.
 func observeNegativeJob(ctx context.Context, clientset kubernetes.Interface, namespace, jobName string, window, pollInterval, maxGap time.Duration, logf func(format string, args ...any)) (int, error) {
 	observations := 0
 	lastObservation := time.Now()
@@ -282,11 +284,35 @@ func observeNegativeJob(ctx context.Context, clientset kubernetes.Interface, nam
 		logf("Negative job %s: poll failed %v after the last successful observation (limit %v), retrying: %v", jobName, time.Since(lastObservation).Round(time.Millisecond), maxGap, err)
 		return nil
 	}
-
-	err := wait.PollUntilContextTimeout(ctx, pollInterval, window, true, func(ctx context.Context) (bool, error) {
+	// watchRead logs every poll interval while a read is running, and the
+	// returned function stops it.
+	watchRead := func(read string) func() {
+		start := time.Now()
+		stop, stopped := make(chan struct{}), make(chan struct{})
+		go func() {
+			defer close(stopped)
+			ticker := time.NewTicker(pollInterval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-stop:
+					return
+				case <-ticker.C:
+					logf("Negative job %s: %s still running after %v (limit %v since the last successful observation)", jobName, read, time.Since(start).Round(time.Millisecond), maxGap)
+				}
+			}
+		}()
+		return func() {
+			close(stop)
+			<-stopped
+		}
+	}
+	poll := func(ctx context.Context) error {
+		done := watchRead("job get")
 		job, err := clientset.BatchV1().Jobs(namespace).Get(ctx, jobName, metav1.GetOptions{})
+		done()
 		if err != nil {
-			return false, failedPoll(err)
+			return failedPoll(err)
 		}
 
 		isSuspended := job.Spec.Suspend != nil && *job.Spec.Suspend
@@ -294,34 +320,48 @@ func observeNegativeJob(ctx context.Context, clientset kubernetes.Interface, nam
 		// Always list the Job's pods and assert zero bound/running pods,
 		// even when the job is suspended. A broken controller could suspend
 		// the Job after some pods were already created/bound.
+		done = watchRead("pod list")
 		pods, err := clientset.CoreV1().Pods(namespace).List(ctx, metav1.ListOptions{
 			LabelSelector: "job-name=" + jobName,
 		})
+		done()
 		if err != nil {
-			return false, failedPoll(err)
+			return failedPoll(err)
 		}
 
 		for _, pod := range pods.Items {
 			if pod.Status.Phase == corev1.PodRunning || pod.Spec.NodeName != "" {
-				return false, fmt.Errorf("negative job %s has a running or bound pod %s (partial scheduling detected, suspended=%v)", jobName, pod.Name, isSuspended)
+				return fmt.Errorf("negative job %s has a running or bound pod %s (partial scheduling detected, suspended=%v)", jobName, pod.Name, isSuspended)
 			}
 		}
 
 		// A read that stalled past maxGap and then succeeded does not cover the
 		// time it was stalled.
 		if err := gapError(); err != nil {
-			return false, err
+			return err
 		}
 		observations++
 		lastObservation = time.Now()
+		return nil
+	}
+
+	// The poll function never reports done, so polling ends only with
+	// pollErr or with the end of ctx or of the window, and its own error adds
+	// nothing.
+	var pollErr error
+	_ = wait.PollUntilContextTimeout(ctx, pollInterval, window, true, func(ctx context.Context) (bool, error) {
+		pollErr = poll(ctx)
 		// Continue polling - we want to observe the entire verification window
-		return false, nil
+		return false, pollErr
 	})
 
-	// The poll function never reports done, so err is never nil.
 	switch {
-	case !wait.Interrupted(err):
-		return observations, err
+	case pollErr != nil && (ctx.Err() == nil || !wait.Interrupted(pollErr)):
+		// A read failed, or found partial scheduling, or the gap passed the
+		// limit.
+		// Only a read that reports the caller's own cancellation is not
+		// returned as is.
+		return observations, pollErr
 	case ctx.Err() != nil:
 		// The caller's context ended, not the verification window.
 		return observations, fmt.Errorf("verification of negative job %s stopped before the %v window ended: %w", jobName, window, ctx.Err())
