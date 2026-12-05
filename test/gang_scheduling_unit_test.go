@@ -816,3 +816,39 @@ func TestObserveNegativeJobWaitsForStalledReadLog(t *testing.T) {
 		<-finished
 	})
 }
+
+func TestObserveNegativeJobSkipsRetryableStatuses(t *testing.T) {
+	gr := schema.GroupResource{Resource: "pods"}
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{name: "Timeout", err: apierrors.NewTimeoutError("request timed out", 0)},
+		{name: "ServerTimeout", err: apierrors.NewServerTimeout(gr, "list", 0)},
+		{name: "TooManyRequests", err: apierrors.NewTooManyRequests("throttled", 0)},
+		{name: "ServiceUnavailable", err: apierrors.NewServiceUnavailable("unavailable")},
+		{name: "InternalError", err: apierrors.NewInternalError(errors.New("etcd leader changed"))},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				c := kubefake.NewClientset(&batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: "neg-job", Namespace: "gang"}})
+				var calls atomic.Int32
+				c.PrependReactor("list", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+					// The second read fails once, between successful reads.
+					if calls.Add(1) == 2 {
+						return true, nil, tc.err
+					}
+					return false, nil, nil
+				})
+
+				observations, err := observeNegativeJob(context.Background(), c, "gang", "neg-job", 450*time.Millisecond, 100*time.Millisecond, time.Second, t.Logf)
+				if err != nil {
+					t.Fatalf("expected %s to be skipped, got %v", tc.name, err)
+				}
+				if observations != 4 {
+					t.Fatalf("observations = %d, want 4 (polls at 0, 200, 300 and 400ms)", observations)
+				}
+			})
+		})
+	}
+}
