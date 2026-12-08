@@ -96,7 +96,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(d)
     def do_GET(self):
-        if self.path == "/healthz":
+        if self.path in ("/", "/healthz"):
             self.reply(200, b"ok", "text/plain")
         elif self.path == "/v1/models":
             self.reply(200, json.dumps({"object":"list","data":[{"id":"test-model","object":"model"}]}))
@@ -133,6 +133,7 @@ BACKEND_0 = os.environ["BACKEND_0_NAME"]
 BACKEND_1 = os.environ["BACKEND_1_NAME"]
 IP_0 = os.environ["BACKEND_0_IP"]
 IP_1 = os.environ["BACKEND_1_IP"]
+WARMUP_SECONDS = int(os.environ.get("WARMUP_SECONDS", "180"))
 HDR = "test-epp-endpoint-selection"
 BODY = json.dumps({"model":"test-model","messages":[{"role":"user","content":"ping"}]}).encode()
 
@@ -144,17 +145,20 @@ def call(target_ip=""):
     with urllib.request.urlopen(req, timeout=10) as r:
         return json.loads(r.read())["choices"][0]["message"]["content"]
 
-# Wait for the gateway to be reachable before testing endpoint selection.
-for i in range(36):
-    try:
-        call()
-        break
-    except Exception as e:
-        print("warmup %d: %s" % (i, e), flush=True)
-        time.sleep(5)
-else:
-    print("GAIE_TEST: ERROR: gateway not reachable after warmup", flush=True)
-    sys.exit(1)
+# Warm up both backends via EPP selection header before testing.
+warmup_deadline = time.time() + WARMUP_SECONDS
+for ip, label in [(IP_0, "backend-0"), (IP_1, "backend-1")]:
+    while True:
+        if time.time() > warmup_deadline:
+            print("GAIE_TEST: ERROR: %s not reachable via EPP selection after warmup" % label, flush=True)
+            sys.exit(1)
+        try:
+            call(ip)
+            print("warmup %s: EPP selection reachable" % label, flush=True)
+            break
+        except Exception as e:
+            print("warmup %s: %s" % (label, e), flush=True)
+            time.sleep(5)
 
 REQUESTS_PER_TARGET = 5
 
@@ -654,6 +658,7 @@ func runGAIEProbe(ctx context.Context, t *testing.T, c kubernetes.Interface, ns,
 					{Name: "BACKEND_1_NAME", Value: gaieBackend1Name},
 					{Name: "BACKEND_0_IP", Value: backend0IP},
 					{Name: "BACKEND_1_IP", Value: backend1IP},
+					{Name: "WARMUP_SECONDS", Value: strconv.Itoa(int(timeout.Seconds()))},
 				},
 				Resources: corev1.ResourceRequirements{
 					Requests: corev1.ResourceList{

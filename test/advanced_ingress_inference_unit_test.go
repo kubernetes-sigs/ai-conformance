@@ -191,7 +191,8 @@ func TestGAIEProbeScript(t *testing.T) {
 	for _, want := range []string{
 		"GAIE_TEST: PASS", "GAIE_TEST: FAIL", "GAIE_TEST: DONE",
 		"GATEWAY_URL", "BACKEND_0_IP", "BACKEND_1_IP",
-		"test-epp-endpoint-selection",
+		"test-epp-endpoint-selection", "WARMUP_SECONDS",
+		"EPP selection reachable",
 	} {
 		if !strings.Contains(gaieProbeScript, want) {
 			t.Errorf("gaieProbeScript missing expected string %q", want)
@@ -202,6 +203,7 @@ func TestGAIEProbeScript(t *testing.T) {
 func TestGAIEBackendScript(t *testing.T) {
 	for _, want := range []string{
 		"BACKEND_NAME", "/completions", "/healthz", "/v1/models",
+		"\"/\", \"/healthz\"",
 		"ThreadingHTTPServer", "has_dualstack_ipv6",
 	} {
 		if !strings.Contains(gaieBackendScript, want) {
