@@ -37,16 +37,20 @@ go test -v -short ./test
 | Test Name | KAR | Manifest Key (`spec.<category>.<id>`) | Requirement Level |
 |---|---|---|---|
 | `TestAcceleratorDriverRuntimeManagement` | [KAR-0001](../kars/0001-accelerator-driver-runtime-management/README.md) | `spec.accelerators.driver_runtime_management` | MUST (v1.38+)<br>_SHOULD (v1.37)_ |
-| `TestGatewayAPIInference` | [KAR-0111](../kars/0111-gateway-api-inference/README.md) | `spec.networking.ai_inference` | MUST |
+| TBD | [KAR-0003](../kars/0003-gpu-sharing/README.md) | `spec.accelerators.gpu_sharing` | SHOULD |
+| TBD | [KAR-0004](../kars/0004-virtualized-accelerators/README.md) | `spec.accelerators.virtualized_accelerator` | SHOULD |
+| TBD | [KAR-0010](../kars/0010-high-performance-pod-to-pod-communication/README.md) | `spec.networking.high_performance_networking` | SHOULD |
 | `TestAdvancedInferenceIngress` | [KAR-0011](../kars/0011-advanced-ingress-inference/README.md) | `spec.networking.advanced_inference_ingress` | SHOULD |
+| `TestWorkloadSandboxing` | [KAR-0020](../kars/0020-workload-sandboxing/README.md) | `spec.security.workload_sandboxing` | MUST (v1.38+)<br>_SHOULD (v1.37)_ |
+| TBD | [KAR-0041](../kars/0041-disaggregated-inference/README.md) | `spec.networking.disaggregated_inference` | SHOULD |
+| `TestSecureAcceleratorAccess` | [KAR-0049](../kars/0049-secure-accelerator-access/README.md) | `spec.security.secure_accelerator_access` | MUST |
 | `TestGangScheduling` | [KAR-0053](../kars/0053-gang-scheduling/README.md) | `spec.schedulingOrchestration.gang_scheduling` | MUST |
 | `TestAcceleratorClusterAutoscaling` | [KAR-0055](../kars/0055-cluster-autoscaling-for-accelerators/README.md) | `spec.schedulingOrchestration.cluster_autoscaling` | MUST |
 | `TestHPAAutoscaling` | [KAR-0057](../kars/0057-hpa-autoscaling-for-ai-workloads/README.md) | `spec.schedulingOrchestration.pod_autoscaling` | MUST |
 | `TestAcceleratorPerformanceMetrics` | [KAR-0059](../kars/0059-accelerator-performance-metrics/README.md) | `spec.observability.accelerator_metrics` | MUST |
 | `TestAIServiceMetrics` | [KAR-0061](../kars/0061-ai-job-inference-service-metrics/README.md) | `spec.observability.ai_service_metrics` | MUST |
-| `TestSecureAcceleratorAccess` | [KAR-0049](../kars/0049-secure-accelerator-access/README.md) | `spec.security.secure_accelerator_access` | MUST |
-| `TestWorkloadSandboxing` | [KAR-0020](../kars/0020-workload-sandboxing/README.md) | `spec.security.workload_sandboxing` | MUST (v1.38+)<br>_SHOULD (v1.37)_ |
 | `TestRobustCRDControllerOperation` | [KAR-0063](../kars/0063-robust-crd-controller-operation/README.md) | `spec.operator.robust_controller` | MUST |
+| `TestGatewayAPIInference` | [KAR-0111](../kars/0111-gateway-api-inference/README.md) | `spec.networking.ai_inference` | MUST |
 
 ### Workload Sandboxing
 
