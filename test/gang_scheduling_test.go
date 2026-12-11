@@ -219,15 +219,100 @@ func verifyJobComplete(ctx context.Context, t *testing.T, clientset kubernetes.I
 	t.Logf("Positive job %s completed with %d pods verified", jobName, len(pods.Items))
 }
 
-func verifyJobSuspendedOrPending(ctx context.Context, t *testing.T, clientset kubernetes.Interface, namespace, jobName string) {
+func verifyJobSuspendedOrPending(ctx context.Context, t testing.TB, clientset kubernetes.Interface, namespace, jobName string) {
 	verificationWindow := *gangNegativeWindow
 	pollInterval := 1 * time.Second
 	t.Logf("Verifying negative job %s remains suspended or pending without partial pods for %v...", jobName, verificationWindow)
 
-	err := wait.PollUntilContextTimeout(ctx, pollInterval, verificationWindow, true, func(ctx context.Context) (bool, error) {
+	observations, err := observeNegativeJob(ctx, clientset, namespace, jobName, verificationWindow, pollInterval, negativeMaxGap(pollInterval), t.Logf)
+	if err != nil {
+		t.Fatalf("Failed to verify negative job: %v", err)
+	}
+	t.Logf("Negative job %s remained suspended or pending with 0 bound pods in %d successful observations during the %v verification window.", jobName, observations, verificationWindow)
+}
+
+// negativeMaxGap returns the longest time the negative check may go without a
+// successful observation.
+// Two failed polls in a row are tolerated.
+// The extra half interval leaves room for request latency, so a poll that
+// recovers after two failures is not counted as a gap.
+func negativeMaxGap(pollInterval time.Duration) time.Duration {
+	return 3*pollInterval + pollInterval/2
+}
+
+// observeNegativeJob polls the Job and its Pods for the whole window and
+// returns the number of polls in which both reads succeeded and no Pod was
+// bound or Running.
+// A poll whose Job Get or Pod List fails is not an observation.
+// A retryable API error, or an error caused by the window ending (such as the
+// client rate limiter refusing a request near the deadline, #84), skips the
+// poll.
+// Any other error from a read fails the check, including a cancellation that
+// did not come from ctx.
+// The check also fails if more than maxGap passes without a successful
+// observation, counted from the start and checked on every poll and at the
+// end of the window, so an outage or a stalled request cannot hide partial
+// scheduling.
+// It fails if the window ends with no successful observation, and if ctx is
+// cancelled or reaches its deadline before the window ends.
+// Each skipped poll is logged through logf with the time since the last
+// successful observation, and a read still running after a poll interval is
+// logged every interval, so a slow failure is visible before it ends.
+func observeNegativeJob(ctx context.Context, clientset kubernetes.Interface, namespace, jobName string, window, pollInterval, maxGap time.Duration, logf func(format string, args ...any)) (int, error) {
+	observations := 0
+	lastObservation := time.Now()
+	var lastAPIError error
+	gapError := func() error {
+		// A cancelled caller is reported as cancellation after the poll ends,
+		// not as a gap.
+		if ctx.Err() != nil {
+			return nil
+		}
+		if gap := time.Since(lastObservation); gap > maxGap {
+			return fmt.Errorf("no successful observation of negative job %s for %v, more than the %v limit%s", jobName, gap.Round(time.Millisecond), maxGap, lastAPIErrorSuffix(lastAPIError))
+		}
+		return nil
+	}
+	failedPoll := func(err error) error {
+		lastAPIError = err
+		if !isSkippablePollError(err) {
+			return err
+		}
+		if err := gapError(); err != nil {
+			return err
+		}
+		logf("Negative job %s: poll failed %v after the last successful observation (limit %v), retrying: %v", jobName, time.Since(lastObservation).Round(time.Millisecond), maxGap, err)
+		return nil
+	}
+	// watchRead logs every poll interval while a read is running, and the
+	// returned function stops it.
+	watchRead := func(read string) func() {
+		start := time.Now()
+		stop, stopped := make(chan struct{}), make(chan struct{})
+		go func() {
+			defer close(stopped)
+			ticker := time.NewTicker(pollInterval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-stop:
+					return
+				case <-ticker.C:
+					logf("Negative job %s: %s still running after %v (limit %v since the last successful observation)", jobName, read, time.Since(start).Round(time.Millisecond), maxGap)
+				}
+			}
+		}()
+		return func() {
+			close(stop)
+			<-stopped
+		}
+	}
+	poll := func(ctx context.Context) error {
+		done := watchRead("job get")
 		job, err := clientset.BatchV1().Jobs(namespace).Get(ctx, jobName, metav1.GetOptions{})
+		done()
 		if err != nil {
-			return false, err
+			return failedPoll(err)
 		}
 
 		isSuspended := job.Spec.Suspend != nil && *job.Spec.Suspend
@@ -235,32 +320,80 @@ func verifyJobSuspendedOrPending(ctx context.Context, t *testing.T, clientset ku
 		// Always list the Job's pods and assert zero bound/running pods,
 		// even when the job is suspended. A broken controller could suspend
 		// the Job after some pods were already created/bound.
+		done = watchRead("pod list")
 		pods, err := clientset.CoreV1().Pods(namespace).List(ctx, metav1.ListOptions{
 			LabelSelector: "job-name=" + jobName,
 		})
+		done()
 		if err != nil {
-			return false, err
+			return failedPoll(err)
 		}
 
 		for _, pod := range pods.Items {
 			if pod.Status.Phase == corev1.PodRunning || pod.Spec.NodeName != "" {
-				return false, fmt.Errorf("negative job %s has a running or bound pod %s (partial scheduling detected, suspended=%v)", jobName, pod.Name, isSuspended)
+				return fmt.Errorf("negative job %s has a running or bound pod %s (partial scheduling detected, suspended=%v)", jobName, pod.Name, isSuspended)
 			}
 		}
 
+		// A read that stalled past maxGap and then succeeded does not cover the
+		// time it was stalled.
+		if err := gapError(); err != nil {
+			return err
+		}
+		observations++
+		lastObservation = time.Now()
+		return nil
+	}
+
+	// The poll function never reports done, so polling ends only with
+	// pollErr or with the end of ctx or of the window, and its own error adds
+	// nothing.
+	var pollErr error
+	_ = wait.PollUntilContextTimeout(ctx, pollInterval, window, true, func(ctx context.Context) (bool, error) {
+		pollErr = poll(ctx)
 		// Continue polling - we want to observe the entire verification window
-		return false, nil
+		return false, pollErr
 	})
 
-	if err != nil {
-		if errors.Is(err, context.DeadlineExceeded) || strings.Contains(err.Error(), "timed out") || strings.Contains(err.Error(), "context deadline") {
-			t.Logf("Negative job %s successfully remained suspended or pending with 0 bound pods throughout the %v verification window.", jobName, verificationWindow)
-		} else {
-			t.Fatalf("Failed to verify negative job: %v", err)
-		}
-	} else {
-		t.Fatalf("Unexpected success from polling loop")
+	switch {
+	case pollErr != nil && (ctx.Err() == nil || !wait.Interrupted(pollErr)):
+		// A read failed, or found partial scheduling, or the gap passed the
+		// limit.
+		// Only a read that reports the caller's own cancellation is not
+		// returned as is.
+		return observations, pollErr
+	case ctx.Err() != nil:
+		// The caller's context ended, not the verification window.
+		return observations, fmt.Errorf("verification of negative job %s stopped before the %v window ended: %w", jobName, window, ctx.Err())
+	case observations == 0:
+		return 0, fmt.Errorf("no successful observation of negative job %s during the %v verification window%s", jobName, window, lastAPIErrorSuffix(lastAPIError))
+	default:
+		return observations, gapError()
 	}
+}
+
+// isSkippablePollError reports whether err should only skip the poll: a
+// retryable API error, a timeout (including the request's context reaching
+// its deadline), or the client rate limiter refusing a request that would not
+// finish before the deadline.
+// Errors are classified by their content, not by whether the context has
+// ended, so a permanent error returned near the deadline still fails.
+// A status error from the API server is classified by its status alone, so a
+// permanent one whose message happens to contain a transport or rate limiter
+// phrase still fails.
+// A cancelled caller is not skipped here; the poll ends and the caller's
+// context error is reported.
+func isSkippablePollError(err error) bool {
+	var status apierrors.APIStatus
+	if errors.As(err, &status) {
+		return apierrors.IsTimeout(err) ||
+			apierrors.IsServerTimeout(err) ||
+			apierrors.IsTooManyRequests(err) ||
+			apierrors.IsServiceUnavailable(err) ||
+			apierrors.IsInternalError(err)
+	}
+	return isRetryableAPIError(err) ||
+		strings.Contains(err.Error(), "would exceed context deadline")
 }
 
 func buildResourceList(cpuReq, memReq string) corev1.ResourceList {
