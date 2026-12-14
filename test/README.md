@@ -38,7 +38,7 @@ go test -v -short ./test
 |---|---|---|---|
 | `TestAcceleratorDriverRuntimeManagement` | [KAR-0001](../kars/0001-accelerator-driver-runtime-management/README.md) | `spec.accelerators.driver_runtime_management` | MUST (v1.38+)<br>_SHOULD (v1.37)_ |
 | TBD | [KAR-0003](../kars/0003-gpu-sharing/README.md) | `spec.accelerators.gpu_sharing` | SHOULD |
-| TBD | [KAR-0004](../kars/0004-virtualized-accelerators/README.md) | `spec.accelerators.virtualized_accelerator` | SHOULD |
+| `TestVirtualizedAccelerators` | [KAR-0004](../kars/0004-virtualized-accelerators/README.md) | `spec.accelerators.virtualized_accelerator` | SHOULD |
 | TBD | [KAR-0010](../kars/0010-high-performance-pod-to-pod-communication/README.md) | `spec.networking.high_performance_networking` | SHOULD |
 | `TestAdvancedInferenceIngress` | [KAR-0011](../kars/0011-advanced-ingress-inference/README.md) | `spec.networking.advanced_inference_ingress` | SHOULD |
 | `TestWorkloadSandboxing` | [KAR-0020](../kars/0020-workload-sandboxing/README.md) | `spec.security.workload_sandboxing` | MUST (v1.38+)<br>_SHOULD (v1.37)_ |
