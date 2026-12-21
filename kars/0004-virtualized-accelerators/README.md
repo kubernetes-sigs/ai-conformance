@@ -29,19 +29,12 @@ We can test this capability by deploying workloads that request physical fractio
 
 ### Automated Tests
 
-The automated conformance test `TestVirtualizedAccelerators` was added in [#TBD](https://github.com/kubernetes-sigs/ai-conformance/pull/TBD). It is skipped when neither `-vgpu-device-class` nor `-vgpu-resource` is set, so platforms without virtualized accelerator support can opt out cleanly.
-
-**Flags:**
-- `-vgpu-device-class`: DRA DeviceClass for the virtualized accelerator (e.g. `vgpu.nvidia.com`). When set, the test requests a vGPU via DRA.
-- `-vgpu-dra-driver`: DRA driver name for ResourceSlice lookups; defaults to `-vgpu-device-class` when unset.
-- `-vgpu-resource`: Extended resource name for the virtualized accelerator (e.g. `nvidia.com/vgpu-1g.5gb`). Used when DRA is unavailable or unset.
-- `-vgpu-device-pattern`: Shell glob matching vGPU device nodes inside a container (e.g. `/dev/nvidia-caps/nvidia-cap*`). When set, enables in-container device visibility verification.
-- `-vgpu-schedule-timeout`: How long to wait for the vGPU pod to reach Running (default 2m).
+The automated conformance test `TestVirtualizedAccelerators` was added in [#125](https://github.com/kubernetes-sigs/ai-conformance/pull/125). It is skipped when neither `-vgpu-device-class` nor `-vgpu-resource` is set, so platforms without virtualized accelerator support can opt out cleanly. See [test/README.md](../../test/README.md#virtualized-accelerators) for all supported flags.
 
 **Subtests:**
 1. `VirtualizedAcceleratorScheduled`: Schedules a pod requesting one virtualized accelerator via DRA or device plugin and verifies it reaches `Running`. An unschedulable pod fails with an `ENVIRONMENT ERROR` explaining which resource was unavailable.
-2. `VirtualizedAcceleratorAccessible`: When `-vgpu-device-pattern` is set, polls the pod's logs to confirm at least one vGPU device node is visible inside the container. Skipped otherwise.
-3. `APIConsistencyWithPhysicalAccelerators`: Checks that the vGPU uses the same allocation mechanism (DRA or device plugin) as physical accelerators on the cluster. A mismatch is logged as a `WARNING` rather than a failure because the KAR is SHOULD.
+2. `VirtualizedAcceleratorAccessible`: Polls the pod's logs to confirm at least one vGPU device node is visible inside the container, using the `-vgpu-device-pattern` flag (defaults to the DevicePattern of `-accelerator-type`). Skipped only when no device pattern can be resolved.
+3. `APIConsistencyWithPhysicalAccelerators`: Verifies that the vGPU uses the same allocation mechanism (DRA or device plugin) as physical accelerators on the cluster. A mismatch is a `FAIL` because consistent API exposure is the core requirement of this KAR. Skipped when the vGPU flags reference the same resource as the physical accelerator.
 
 ## Implementation History
 

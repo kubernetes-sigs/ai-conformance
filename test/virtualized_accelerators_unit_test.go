@@ -1,123 +1,24 @@
 package conformance
 
 import (
-	"strings"
 	"testing"
-
-	corev1 "k8s.io/api/core/v1"
 )
 
-func TestBuildVGPUTestPod(t *testing.T) {
-	baseContainers := func() []corev1.Container {
-		return []corev1.Container{
-			{Name: "prober", Image: "ubuntu:22.04", Command: []string{"/bin/sh", "-c"}, Args: []string{"sleep 3600"}},
-		}
-	}
-
-	t.Run("DRA", func(t *testing.T) {
-		spec := vgpuAllocationSpec{
-			mode:        allocationModeDRA,
-			deviceClass: "vgpu.nvidia.com",
-		}
-		pod, err := buildVGPUTestPod("test-ns", "vgpu-pod", baseContainers(), spec)
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-		if len(pod.Spec.ResourceClaims) != 1 {
-			t.Errorf("expected 1 ResourceClaim, got %d", len(pod.Spec.ResourceClaims))
-		}
-		if pod.Spec.ResourceClaims[0].ResourceClaimTemplateName == nil ||
-			*pod.Spec.ResourceClaims[0].ResourceClaimTemplateName != vgpuClaimTemplateName {
-			t.Errorf("expected ResourceClaimTemplateName %q, got %v",
-				vgpuClaimTemplateName, pod.Spec.ResourceClaims[0].ResourceClaimTemplateName)
-		}
-		if len(pod.Spec.Containers[0].Resources.Claims) != 1 {
-			t.Errorf("expected container to reference 1 claim, got %d", len(pod.Spec.Containers[0].Resources.Claims))
-		}
-		if len(pod.Spec.Containers[0].Resources.Limits) != 0 {
-			t.Errorf("DRA mode should not set resource limits, got %v", pod.Spec.Containers[0].Resources.Limits)
-		}
-	})
-
-	t.Run("DevicePlugin", func(t *testing.T) {
-		spec := vgpuAllocationSpec{
-			mode:             allocationModeDevicePlugin,
-			extendedResource: "nvidia.com/vgpu-1g.5gb",
-		}
-		pod, err := buildVGPUTestPod("test-ns", "vgpu-pod", baseContainers(), spec)
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-		if len(pod.Spec.ResourceClaims) != 0 {
-			t.Errorf("device-plugin mode should not set ResourceClaims, got %v", pod.Spec.ResourceClaims)
-		}
-		rn := corev1.ResourceName("nvidia.com/vgpu-1g.5gb")
-		qty, ok := pod.Spec.Containers[0].Resources.Limits[rn]
-		if !ok {
-			t.Fatalf("extended resource %q not in container Limits", rn)
-		}
-		if qty.Value() != 1 {
-			t.Errorf("expected limit of 1, got %s", qty.String())
-		}
-	})
-
-	t.Run("DevicePluginWithoutResource", func(t *testing.T) {
-		spec := vgpuAllocationSpec{
-			mode:             allocationModeDevicePlugin,
-			extendedResource: "",
-		}
-		_, err := buildVGPUTestPod("test-ns", "vgpu-pod", baseContainers(), spec)
-		if err == nil {
-			t.Fatal("expected error for device-plugin mode without -vgpu-resource, got nil")
-		}
-	})
-
-	t.Run("UnknownMode", func(t *testing.T) {
-		spec := vgpuAllocationSpec{mode: "unknown"}
-		_, err := buildVGPUTestPod("test-ns", "vgpu-pod", baseContainers(), spec)
-		if err == nil {
-			t.Fatal("expected error for unknown allocation mode, got nil")
-		}
-	})
-}
-
-func TestVGPUProbingContainer(t *testing.T) {
-	t.Run("WithDevicePattern", func(t *testing.T) {
-		c := vgpuProbingContainer("prober", "/dev/nvidia-caps/nvidia-cap*")
-		if len(c.Args) == 0 {
-			t.Fatal("container has no args")
-		}
-		if !strings.Contains(c.Args[0], "/dev/nvidia-caps/nvidia-cap*") {
-			t.Errorf("args should contain the device pattern, got: %s", c.Args[0])
-		}
-		if !strings.Contains(c.Args[0], acceleratorCountResultPrefix) {
-			t.Errorf("args should contain the probe result prefix %q, got: %s", acceleratorCountResultPrefix, c.Args[0])
-		}
-	})
-
-	t.Run("WithoutDevicePattern", func(t *testing.T) {
-		c := vgpuProbingContainer("prober", "")
-		if len(c.Args) == 0 {
-			t.Fatal("container has no args")
-		}
-		if strings.Contains(c.Args[0], acceleratorCountResultPrefix) {
-			t.Errorf("args should not contain the probe prefix when no device pattern is set, got: %s", c.Args[0])
-		}
-	})
-}
-
-func TestResolveVGPUSpec(t *testing.T) {
-	// Save and restore global flag values so individual subtests are isolated.
+func TestResolveVGPUConfig(t *testing.T) {
 	origDC := *vgpuDeviceClass
 	origER := *vgpuResource
+	origDriver := *vgpuDRADriver
+	origPattern := *vgpuDevicePattern
 	t.Cleanup(func() {
 		*vgpuDeviceClass = origDC
 		*vgpuResource = origER
+		*vgpuDRADriver = origDriver
+		*vgpuDevicePattern = origPattern
 	})
 
 	t.Run("NeitherSet", func(t *testing.T) {
 		*vgpuDeviceClass, *vgpuResource = "", ""
-		_, ok := resolveVGPUSpec()
+		_, _, ok := resolveVGPUConfig()
 		if ok {
 			t.Error("expected ok=false when neither flag is set")
 		}
@@ -125,58 +26,128 @@ func TestResolveVGPUSpec(t *testing.T) {
 
 	t.Run("OnlyDeviceClass", func(t *testing.T) {
 		*vgpuDeviceClass, *vgpuResource = "vgpu.nvidia.com", ""
-		spec, ok := resolveVGPUSpec()
+		_, mode, ok := resolveVGPUConfig()
 		if !ok {
 			t.Fatal("expected ok=true")
 		}
-		if spec.mode != allocationModeDRA {
-			t.Errorf("expected mode %q, got %q", allocationModeDRA, spec.mode)
-		}
-		if spec.deviceClass != "vgpu.nvidia.com" {
-			t.Errorf("expected deviceClass %q, got %q", "vgpu.nvidia.com", spec.deviceClass)
+		if mode != allocationModeDRA {
+			t.Errorf("expected mode %q, got %q", allocationModeDRA, mode)
 		}
 	})
 
 	t.Run("OnlyResource", func(t *testing.T) {
 		*vgpuDeviceClass, *vgpuResource = "", "nvidia.com/vgpu-1g.5gb"
-		spec, ok := resolveVGPUSpec()
+		_, mode, ok := resolveVGPUConfig()
 		if !ok {
 			t.Fatal("expected ok=true")
 		}
-		if spec.mode != allocationModeDevicePlugin {
-			t.Errorf("expected mode %q, got %q", allocationModeDevicePlugin, spec.mode)
-		}
-		if spec.extendedResource != "nvidia.com/vgpu-1g.5gb" {
-			t.Errorf("expected extendedResource %q, got %q", "nvidia.com/vgpu-1g.5gb", spec.extendedResource)
+		if mode != allocationModeDevicePlugin {
+			t.Errorf("expected mode %q, got %q", allocationModeDevicePlugin, mode)
 		}
 	})
 
 	t.Run("BothSet", func(t *testing.T) {
 		*vgpuDeviceClass, *vgpuResource = "vgpu.nvidia.com", "nvidia.com/vgpu-1g.5gb"
-		spec, ok := resolveVGPUSpec()
+		_, mode, ok := resolveVGPUConfig()
 		if !ok {
 			t.Fatal("expected ok=true")
 		}
-		if spec.mode != allocationModeAuto {
-			t.Errorf("expected mode %q, got %q", allocationModeAuto, spec.mode)
+		if mode != allocationModeAuto {
+			t.Errorf("expected mode %q, got %q", allocationModeAuto, mode)
+		}
+	})
+
+	t.Run("DRADriverInheritedFromAcceleratorType", func(t *testing.T) {
+		*vgpuDeviceClass, *vgpuResource = "mig.nvidia.com", ""
+		*vgpuDRADriver = ""
+		cfg, _, ok := resolveVGPUConfig()
+		if !ok {
+			t.Fatal("expected ok=true")
+		}
+		// -accelerator-type defaults to "nvidia" whose DRADriver is "gpu.nvidia.com",
+		// proving that the driver is not silently derived from the DeviceClass name.
+		if cfg.DRADriver != "gpu.nvidia.com" {
+			t.Errorf("expected DRADriver %q from -accelerator-type config, got %q", "gpu.nvidia.com", cfg.DRADriver)
+		}
+	})
+
+	t.Run("DRADriverExplicitOverride", func(t *testing.T) {
+		*vgpuDeviceClass, *vgpuResource = "mig.nvidia.com", ""
+		*vgpuDRADriver = "custom-driver.example.com"
+		cfg, _, ok := resolveVGPUConfig()
+		if !ok {
+			t.Fatal("expected ok=true")
+		}
+		if cfg.DRADriver != "custom-driver.example.com" {
+			t.Errorf("expected explicit DRADriver %q, got %q", "custom-driver.example.com", cfg.DRADriver)
+		}
+	})
+
+	t.Run("DevicePatternInheritedFromAcceleratorType", func(t *testing.T) {
+		*vgpuDeviceClass, *vgpuResource = "mig.nvidia.com", ""
+		*vgpuDevicePattern = ""
+		cfg, _, ok := resolveVGPUConfig()
+		if !ok {
+			t.Fatal("expected ok=true")
+		}
+		// -accelerator-type defaults to "nvidia" whose DevicePattern is "/dev/nvidia[0-9]*".
+		if cfg.DevicePattern != "/dev/nvidia[0-9]*" {
+			t.Errorf("expected DevicePattern %q from -accelerator-type config, got %q", "/dev/nvidia[0-9]*", cfg.DevicePattern)
+		}
+	})
+
+	t.Run("DevicePatternExplicitOverride", func(t *testing.T) {
+		*vgpuDeviceClass, *vgpuResource = "mig.nvidia.com", ""
+		*vgpuDevicePattern = "/dev/mygpu[0-9]*"
+		cfg, _, ok := resolveVGPUConfig()
+		if !ok {
+			t.Fatal("expected ok=true")
+		}
+		if cfg.DevicePattern != "/dev/mygpu[0-9]*" {
+			t.Errorf("expected explicit DevicePattern %q, got %q", "/dev/mygpu[0-9]*", cfg.DevicePattern)
 		}
 	})
 }
 
 func TestFormatVGPUResource(t *testing.T) {
 	cases := []struct {
-		spec vgpuAllocationSpec
+		mode string
+		cfg  AcceleratorConfig
 		want string
 	}{
-		{vgpuAllocationSpec{mode: allocationModeDRA, deviceClass: "vgpu.nvidia.com"}, "DeviceClass vgpu.nvidia.com"},
-		{vgpuAllocationSpec{mode: allocationModeDevicePlugin, extendedResource: "nvidia.com/vgpu"}, "nvidia.com/vgpu"},
-		{vgpuAllocationSpec{mode: "unknown", deviceClass: "vgpu.nvidia.com"}, "DeviceClass vgpu.nvidia.com"},
-		{vgpuAllocationSpec{mode: "unknown", extendedResource: "nvidia.com/vgpu"}, "nvidia.com/vgpu"},
+		{allocationModeDRA, AcceleratorConfig{DeviceClass: "vgpu.nvidia.com"}, "DeviceClass vgpu.nvidia.com"},
+		{allocationModeDevicePlugin, AcceleratorConfig{ExtendedResource: "nvidia.com/vgpu"}, "nvidia.com/vgpu"},
+		{"unknown", AcceleratorConfig{DeviceClass: "vgpu.nvidia.com"}, "DeviceClass vgpu.nvidia.com"},
+		{"unknown", AcceleratorConfig{ExtendedResource: "nvidia.com/vgpu"}, "nvidia.com/vgpu"},
 	}
 	for _, tc := range cases {
-		got := formatVGPUResource(tc.spec)
+		got := formatVGPUResource(tc.mode, tc.cfg)
 		if got != tc.want {
-			t.Errorf("formatVGPUResource(%+v) = %q, want %q", tc.spec, got, tc.want)
+			t.Errorf("formatVGPUResource(%q, %+v) = %q, want %q", tc.mode, tc.cfg, got, tc.want)
+		}
+	}
+}
+
+func TestVGPUSameResourceAsPhysical(t *testing.T) {
+	nvidiaPhys := AcceleratorConfig{
+		DeviceClass:      "gpu.nvidia.com",
+		ExtendedResource: "nvidia.com/gpu",
+	}
+	cases := []struct {
+		mode    string
+		vgpuCfg AcceleratorConfig
+		want    bool
+	}{
+		{allocationModeDRA, AcceleratorConfig{DeviceClass: "gpu.nvidia.com"}, true},
+		{allocationModeDRA, AcceleratorConfig{DeviceClass: "mig.nvidia.com"}, false},
+		{allocationModeDevicePlugin, AcceleratorConfig{ExtendedResource: "nvidia.com/gpu"}, true},
+		{allocationModeDevicePlugin, AcceleratorConfig{ExtendedResource: "nvidia.com/vgpu-1g.5gb"}, false},
+		{allocationModeAuto, AcceleratorConfig{DeviceClass: "gpu.nvidia.com"}, false},
+	}
+	for _, tc := range cases {
+		got := vgpuSameResourceAsPhysical(tc.mode, tc.vgpuCfg, nvidiaPhys)
+		if got != tc.want {
+			t.Errorf("vgpuSameResourceAsPhysical(%q, %+v, nvidiaPhys) = %v, want %v", tc.mode, tc.vgpuCfg, got, tc.want)
 		}
 	}
 }
