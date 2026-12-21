@@ -38,7 +38,7 @@ go test -v -short ./test
 |---|---|---|---|
 | `TestAcceleratorDriverRuntimeManagement` | [KAR-0001](../kars/0001-accelerator-driver-runtime-management/README.md) | `spec.accelerators.driver_runtime_management` | MUST (v1.38+)<br>_SHOULD (v1.37)_ |
 | TBD | [KAR-0003](../kars/0003-gpu-sharing/README.md) | `spec.accelerators.gpu_sharing` | SHOULD |
-| TBD | [KAR-0004](../kars/0004-virtualized-accelerators/README.md) | `spec.accelerators.virtualized_accelerator` | SHOULD |
+| `TestVirtualizedAccelerators` | [KAR-0004](../kars/0004-virtualized-accelerators/README.md) | `spec.accelerators.virtualized_accelerator` | SHOULD |
 | TBD | [KAR-0010](../kars/0010-high-performance-pod-to-pod-communication/README.md) | `spec.networking.high_performance_networking` | SHOULD |
 | `TestAdvancedInferenceIngress` | [KAR-0011](../kars/0011-advanced-ingress-inference/README.md) | `spec.networking.advanced_inference_ingress` | SHOULD |
 | `TestWorkloadSandboxing` | [KAR-0020](../kars/0020-workload-sandboxing/README.md) | `spec.security.workload_sandboxing` | MUST (v1.38+)<br>_SHOULD (v1.37)_ |
@@ -81,6 +81,31 @@ The test runs a probe script in the sandboxed pod and then runs the same script 
 The check is point-in-time: it confirms that the platform's mechanism reflects what is installed on the node during the run.
 
 If `-accelerator-type` names a variant the suite does not recognize, the test logs `RESULT: STATUS=UNKNOWN` and skips instead of failing (KAR-0001 Conformance Strategy). Provide manual verification evidence for the requirement in that case.
+
+### Virtualized Accelerators
+
+`TestVirtualizedAccelerators` (KAR-0004) verifies that the platform exposes virtualized accelerators (e.g. vGPU) through the same well-defined Kubernetes mechanism (DRA or device plugin) as physical fractional GPUs, so workloads remain portable across accelerator types.
+
+The test is **skipped by default**. Pass at least one of `-vgpu-device-class` or `-vgpu-resource` to opt in. When neither vgpu-specific flag has a value, the test falls back to the DevicePattern and DRA driver of `-accelerator-type`.
+
+| Flag | Default | Description |
+|---|---|---|
+| `-vgpu-device-class` | `""` | DRA DeviceClass for the virtualized accelerator (e.g. `mig.nvidia.com`). When set, the test requests a vGPU via DRA. |
+| `-vgpu-dra-driver` | `""` | DRA driver name for ResourceSlice lookups. Defaults to the DRA driver of `-accelerator-type` when unset. |
+| `-vgpu-resource` | `""` | Extended resource name for the virtualized accelerator (e.g. `nvidia.com/vgpu-1g.5gb`). Used when DRA is unavailable or unset. |
+| `-vgpu-device-pattern` | `""` | Shell glob matching vGPU device nodes inside a container. Defaults to the DevicePattern of `-accelerator-type` when unset. |
+| `-vgpu-schedule-timeout` | `2m` | How long to wait for the vGPU pod to reach Running. |
+
+```bash
+# device-plugin
+go test -v ./test -run TestVirtualizedAccelerators -args \
+  -vgpu-resource=nvidia.com/vgpu-1g.5gb
+
+# DRA
+go test -v ./test -run TestVirtualizedAccelerators -args \
+  -vgpu-device-class=mig.nvidia.com \
+  -vgpu-device-pattern='/dev/nvidia[0-9]*'
+```
 
 ### Accelerator Cluster Autoscaling
 
