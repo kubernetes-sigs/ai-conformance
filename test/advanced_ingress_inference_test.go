@@ -12,7 +12,6 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -37,8 +36,6 @@ const (
 	gaieProberName      = "gaie-route-prober"
 	gaieRouteOKMarker   = "GAIE_TEST: PASS"
 	gaieEPPHealthPort   = int32(9003)
-	gaieDeleteTimeout   = 5 * time.Minute
-	gaieCleanupReserve  = 2*gaieDeleteTimeout + time.Minute
 	gaieDefaultEPPImage = "registry.k8s.io/gateway-api-inference-extension/lwepp:v1.6.2"
 
 	gaieInferenceGroup = "inference.networking.k8s.io"
@@ -47,8 +44,6 @@ const (
 
 var (
 	inferencePoolGVR = schema.GroupVersionResource{Group: gaieInferenceGroup, Version: "v1", Resource: "inferencepools"}
-	gaieGatewayGVR   = schema.GroupVersionResource{Group: gaieGatewayGroup, Version: "v1", Resource: "gateways"}
-	gaieHTTPRouteGVR = schema.GroupVersionResource{Group: gaieGatewayGroup, Version: "v1", Resource: "httproutes"}
 
 	errGAIENotInstalled = errors.New("gateway API inference extension CRDs not installed")
 	errProbeFailed      = errors.New("probe pod failed (exit non-zero)")
@@ -230,13 +225,13 @@ func TestAdvancedInferenceIngress(t *testing.T) {
 	}
 	t.Logf("Using GatewayClass %s", class)
 
-	// Reserve gaieCleanupReserve for Gateway deletion and namespace termination so
+	// Reserve gatewayAPICleanupReserve for Gateway deletion and namespace termination so
 	// cleanup still finishes before the go test -timeout.
 	budget := *gaieTimeout
 	d, hasDeadline := t.Deadline()
 	if hasDeadline {
 		var budgetErr error
-		if budget, budgetErr = gatewayAPIBudget(budget, time.Until(d), gaieCleanupReserve); budgetErr != nil {
+		if budget, budgetErr = gatewayAPIBudget(budget, time.Until(d), gatewayAPICleanupReserve); budgetErr != nil {
 			t.Fatalf("ENVIRONMENT ERROR: %v", budgetErr)
 		}
 		if budget < *gaieTimeout {
@@ -252,10 +247,11 @@ func TestAdvancedInferenceIngress(t *testing.T) {
 	t.Cleanup(func() {
 		// Delete Gateway API and GAIE resources explicitly first: cloud Gateway
 		// controllers may hold finalizers that block namespace termination.
-		if err := deleteGAIEResourcesAndWait(ctx, dyn, namespace); err != nil {
+		if err := deleteGatewayAndWait(ctx, dyn, namespace, gaieGatewayName,
+			gatewayAPIObject{httpRouteGVR, gaieRouteName}, gatewayAPIObject{inferencePoolGVR, gaiePoolName}); err != nil {
 			t.Errorf("CLEANUP FAILURE: %v", err)
 		}
-		if err := deleteNamespaceAndWaitTimeout(ctx, t, clientset, namespace, gaieDeleteTimeout); err != nil {
+		if err := deleteNamespaceAndWaitTimeout(ctx, t, clientset, namespace, gatewayAPIDeleteTimeout); err != nil {
 			t.Errorf("CLEANUP FAILURE: %v. Ensure namespace %s is manually terminated to avoid resource leaks.", err, namespace)
 		}
 	})
@@ -289,11 +285,11 @@ func TestAdvancedInferenceIngress(t *testing.T) {
 		t.Fatalf("Failed to create InferencePool: %v", err)
 	}
 	gw := buildGAIEGateway(namespace, gaieGatewayName, class, gaieListenerPort)
-	if _, err := dyn.Resource(gaieGatewayGVR).Namespace(namespace).Create(ctx, gw, metav1.CreateOptions{}); err != nil {
+	if _, err := dyn.Resource(gatewayGVR).Namespace(namespace).Create(ctx, gw, metav1.CreateOptions{}); err != nil {
 		t.Fatalf("Failed to create Gateway: %v", err)
 	}
 	route := buildGAIEHTTPRoute(namespace, gaieRouteName, gaieGatewayName, gaiePoolName, gaieBackendPort)
-	if _, err := dyn.Resource(gaieHTTPRouteGVR).Namespace(namespace).Create(ctx, route, metav1.CreateOptions{}); err != nil {
+	if _, err := dyn.Resource(httpRouteGVR).Namespace(namespace).Create(ctx, route, metav1.CreateOptions{}); err != nil {
 		t.Fatalf("Failed to create HTTPRoute: %v", err)
 	}
 
@@ -314,14 +310,14 @@ func TestAdvancedInferenceIngress(t *testing.T) {
 
 	var gatewayAddress string
 	t.Run("GatewayReadiness", func(t *testing.T) {
-		addr, err := waitForGAIEGatewayProgrammed(ctx, dyn, namespace, gaieGatewayName, class, time.Until(deadline))
+		addr, err := waitForGatewayProgrammed(ctx, dyn, namespace, gaieGatewayName, class, time.Until(deadline))
 		if err != nil {
-			t.Fatalf("FAIL: %v", err)
+			t.Fatalf("FAIL: %v; see -gaie-gateway-class and -gaie-timeout", err)
 		}
 		if err := waitForInferencePoolAccepted(ctx, dyn, namespace, gaiePoolName, gaieGatewayName, time.Until(deadline)); err != nil {
 			t.Fatalf("FAIL: %v", err)
 		}
-		if err := waitForGAIEHTTPRouteAccepted(ctx, dyn, namespace, gaieRouteName, gaieGatewayName, time.Until(deadline)); err != nil {
+		if err := waitForHTTPRouteAccepted(ctx, dyn, namespace, gaieRouteName, gaieGatewayName, time.Until(deadline)); err != nil {
 			t.Fatalf("FAIL: %v", err)
 		}
 		gatewayAddress = addr
@@ -363,40 +359,19 @@ func checkGAIEInstalled(c kubernetes.Interface) error {
 // buildGAIEBackendPod builds a single mock inference backend Pod that returns
 // its name in every chat-completions response.
 func buildGAIEBackendPod(ns, name string) *corev1.Pod {
-	port := intstr.FromInt32(gaieBackendPort)
-	return &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      name,
-			Namespace: ns,
-			Labels:    map[string]string{gaieBackendLabel: "gaie-backend"},
+	return gatewayAPIPod(ns, name, map[string]string{gaieBackendLabel: "gaie-backend"}, corev1.Container{
+		Name:    "server",
+		Command: []string{"python3", "-u", "-c", gaieBackendScript},
+		Env: []corev1.EnvVar{
+			{Name: "PORT", Value: strconv.Itoa(int(gaieBackendPort))},
+			{Name: "BACKEND_NAME", Value: name},
 		},
-		Spec: corev1.PodSpec{
-			RestartPolicy:   corev1.RestartPolicyNever,
-			SecurityContext: restrictedPodSecurityContext(),
-			Containers: []corev1.Container{{
-				Name:    "server",
-				Image:   metricsWorkloadImage,
-				Command: []string{"python3", "-u", "-c", gaieBackendScript},
-				Env: []corev1.EnvVar{
-					{Name: "PORT", Value: strconv.Itoa(int(gaieBackendPort))},
-					{Name: "BACKEND_NAME", Value: name},
-				},
-				Ports: []corev1.ContainerPort{{Name: "http", ContainerPort: gaieBackendPort}},
-				ReadinessProbe: &corev1.Probe{
-					ProbeHandler:  corev1.ProbeHandler{HTTPGet: &corev1.HTTPGetAction{Path: "/healthz", Port: port}},
-					PeriodSeconds: 2,
-				},
-				Resources: corev1.ResourceRequirements{
-					Requests: corev1.ResourceList{
-						corev1.ResourceCPU:    resource.MustParse("50m"),
-						corev1.ResourceMemory: resource.MustParse("64Mi"),
-					},
-					Limits: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("128Mi")},
-				},
-				SecurityContext: restrictedContainerSecurityContext(),
-			}},
+		Ports: []corev1.ContainerPort{{Name: "http", ContainerPort: gaieBackendPort}},
+		ReadinessProbe: &corev1.Probe{
+			ProbeHandler:  corev1.ProbeHandler{HTTPGet: &corev1.HTTPGetAction{Path: "/healthz", Port: intstr.FromInt32(gaieBackendPort)}},
+			PeriodSeconds: 2,
 		},
-	}
+	})
 }
 
 // buildGAIEEPP builds the lightweight EPP (lwepp) resources: ServiceAccount,
@@ -528,113 +503,17 @@ func buildGAIEHTTPRoute(ns, name, gatewayName, poolName string, backendPort int3
 	}}
 }
 
-// waitForGAIEGatewayProgrammed polls until the Gateway is Accepted and
-// Programmed and returns its first address.
-func waitForGAIEGatewayProgrammed(ctx context.Context, dyn dynamic.Interface, ns, name, class string, timeout time.Duration) (string, error) {
-	var addr string
-	gw, err := pollGatewayAPIObject(ctx, dyn, gaieGatewayGVR, ns, name, timeout, func(o *unstructured.Unstructured) bool {
-		addr = gatewayAddress(o)
-		return conditionTrue(o.Object, "Accepted", "status", "conditions") &&
-			conditionTrue(o.Object, "Programmed", "status", "conditions") && addr != ""
-	})
-	if err != nil {
-		return "", fmt.Errorf("Gateway %s/%s of GatewayClass %s was not Programmed within %v "+
-			"(Accepted=%t Programmed=%t address=%q): %w; raise -gaie-timeout or verify the GatewayClass",
-			ns, name, class, timeout.Round(time.Second),
-			conditionTrue(gw.Object, "Accepted", "status", "conditions"),
-			conditionTrue(gw.Object, "Programmed", "status", "conditions"),
-			gatewayAddress(gw), err)
-	}
-	return addr, nil
-}
-
 // waitForInferencePoolAccepted polls until the InferencePool has Accepted=True
 // in the status.parents entry for gwName. In GAIE v1, InferencePool conditions
 // are reported per parent Gateway under status.parents[].conditions, not at
 // the top-level status.conditions.
 func waitForInferencePoolAccepted(ctx context.Context, dyn dynamic.Interface, ns, name, gwName string, timeout time.Duration) error {
 	pool, err := pollGatewayAPIObject(ctx, dyn, inferencePoolGVR, ns, name, timeout, func(o *unstructured.Unstructured) bool {
-		parents, _, _ := unstructured.NestedSlice(o.Object, "status", "parents")
-		for _, p := range parents {
-			m, ok := p.(map[string]any)
-			if !ok {
-				continue
-			}
-			if pName, _, _ := unstructured.NestedString(m, "parentRef", "name"); pName != gwName {
-				continue
-			}
-			if conditionTrue(m, "Accepted", "conditions") {
-				return true
-			}
-		}
-		return false
+		return parentConditionsTrue(o, gwName, "Accepted")
 	})
 	if err != nil {
 		return fmt.Errorf("InferencePool %s/%s was not Accepted by Gateway %s within %v: %w; status: %s",
 			ns, name, gwName, timeout.Round(time.Second), err, statusJSON(pool))
-	}
-	return nil
-}
-
-// waitForGAIEHTTPRouteAccepted polls until the HTTPRoute has Accepted=True and
-// ResolvedRefs=True in the status entry for the GAIE Gateway.
-func waitForGAIEHTTPRouteAccepted(ctx context.Context, dyn dynamic.Interface, ns, name, gwName string, timeout time.Duration) error {
-	route, err := pollGatewayAPIObject(ctx, dyn, gaieHTTPRouteGVR, ns, name, timeout, func(o *unstructured.Unstructured) bool {
-		parents, _, _ := unstructured.NestedSlice(o.Object, "status", "parents")
-		for _, p := range parents {
-			m, ok := p.(map[string]any)
-			if !ok {
-				continue
-			}
-			if pName, _, _ := unstructured.NestedString(m, "parentRef", "name"); pName != gwName {
-				continue
-			}
-			if conditionTrue(m, "Accepted", "conditions") && conditionTrue(m, "ResolvedRefs", "conditions") {
-				return true
-			}
-		}
-		return false
-	})
-	if err != nil {
-		return fmt.Errorf("HTTPRoute %s/%s was not Accepted with ResolvedRefs by Gateway %s within %v: %w; status: %s",
-			ns, name, gwName, timeout.Round(time.Second), err, statusJSON(route))
-	}
-	return nil
-}
-
-// deleteGAIEResourcesAndWait deletes the HTTPRoute, InferencePool, and Gateway
-// and waits for the Gateway to be fully removed. Cloud Gateway controllers may
-// hold finalizers; explicitly deleting before the namespace avoids a race with
-// the namespace deletion timeout.
-func deleteGAIEResourcesAndWait(ctx context.Context, dyn dynamic.Interface, ns string) error {
-	for _, gvr := range []schema.GroupVersionResource{gaieHTTPRouteGVR, inferencePoolGVR, gaieGatewayGVR} {
-		name := map[schema.GroupVersionResource]string{
-			gaieHTTPRouteGVR: gaieRouteName,
-			inferencePoolGVR: gaiePoolName,
-			gaieGatewayGVR:   gaieGatewayName,
-		}[gvr]
-		if err := dyn.Resource(gvr).Namespace(ns).Delete(ctx, name, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
-			return fmt.Errorf("failed to delete %s %s: %w", gvr.Resource, name, err)
-		}
-	}
-	var lastAPIError error
-	err := wait.PollUntilContextTimeout(ctx, 2*time.Second, gaieDeleteTimeout, true, func(ctx context.Context) (bool, error) {
-		_, err := dyn.Resource(gaieGatewayGVR).Namespace(ns).Get(ctx, gaieGatewayName, metav1.GetOptions{})
-		switch {
-		case apierrors.IsNotFound(err):
-			return true, nil
-		case err == nil, isRetryableAPIError(err):
-			lastAPIError = err
-			return false, nil
-		case ctx.Err() != nil:
-			return false, ctx.Err()
-		default:
-			return false, err
-		}
-	})
-	if err != nil {
-		return fmt.Errorf("Gateway %s was not deleted within %v%s: %w",
-			gaieGatewayName, gaieDeleteTimeout, lastAPIErrorSuffix(lastAPIError), err)
 	}
 	return nil
 }

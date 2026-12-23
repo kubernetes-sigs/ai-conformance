@@ -117,7 +117,7 @@ func TestGatewayAPIInference(t *testing.T) {
 		t.Fatalf("Failed to create namespace %s: %v", namespace, err)
 	}
 	t.Cleanup(func() {
-		if err := deleteGatewayAndWait(ctx, dyn, namespace); err != nil {
+		if err := deleteGatewayAndWait(ctx, dyn, namespace, gatewayAPIGatewayName, gatewayAPIObject{httpRouteGVR, gatewayAPIRouteName}); err != nil {
 			t.Errorf("CLEANUP FAILURE: %v", err)
 		}
 		if err := deleteNamespaceAndWaitTimeout(ctx, t, clientset, namespace, gatewayAPIDeleteTimeout); err != nil {
@@ -166,11 +166,11 @@ func TestGatewayAPIInference(t *testing.T) {
 
 	t.Logf("Waiting up to %v for the Gateway to be Programmed, the HTTPRoute Accepted and traffic routed...", budget)
 	deadline := time.Now().Add(budget)
-	addr, err := waitForGatewayProgrammed(ctx, dyn, namespace, class, time.Until(deadline))
+	addr, err := waitForGatewayProgrammed(ctx, dyn, namespace, gatewayAPIGatewayName, class, time.Until(deadline))
 	if err != nil {
-		waitFailed(err)
+		waitFailed(fmt.Errorf("%w; see -gateway-api-class and -gateway-api-timeout", err))
 	}
-	if err := waitForHTTPRouteAccepted(ctx, dyn, namespace, time.Until(deadline)); err != nil {
+	if err := waitForHTTPRouteAccepted(ctx, dyn, namespace, gatewayAPIRouteName, gatewayAPIGatewayName, time.Until(deadline)); err != nil {
 		waitFailed(err)
 	}
 	t.Logf("Gateway address: %s", addr)
@@ -292,62 +292,77 @@ func gatewayAddress(gw *unstructured.Unstructured) string {
 	return ""
 }
 
-func routeAcceptedByGateway(route *unstructured.Unstructured) bool {
-	parents, _, _ := unstructured.NestedSlice(route.Object, "status", "parents")
+// parentConditionsTrue reports whether a status.parents entry for the Gateway
+// has all the given conditions set to True.
+func parentConditionsTrue(obj *unstructured.Unstructured, gatewayName string, condTypes ...string) bool {
+	parents, _, _ := unstructured.NestedSlice(obj.Object, "status", "parents")
 	for _, p := range parents {
 		m, ok := p.(map[string]any)
 		if !ok {
 			continue
 		}
-		if name, _, _ := unstructured.NestedString(m, "parentRef", "name"); name != gatewayAPIGatewayName {
+		if name, _, _ := unstructured.NestedString(m, "parentRef", "name"); name != gatewayName {
 			continue
 		}
-		if conditionTrue(m, "Accepted", "conditions") && conditionTrue(m, "ResolvedRefs", "conditions") {
+		allTrue := true
+		for _, c := range condTypes {
+			allTrue = allTrue && conditionTrue(m, c, "conditions")
+		}
+		if allTrue {
 			return true
 		}
 	}
 	return false
 }
 
-func waitForGatewayProgrammed(ctx context.Context, dyn dynamic.Interface, ns, class string, timeout time.Duration) (string, error) {
+// waitForGatewayProgrammed waits for the Gateway to be Accepted and Programmed
+// and returns its address. Callers add their own flag names to the error.
+func waitForGatewayProgrammed(ctx context.Context, dyn dynamic.Interface, ns, name, class string, timeout time.Duration) (string, error) {
 	var addr string
-	gw, err := pollGatewayAPIObject(ctx, dyn, gatewayGVR, ns, gatewayAPIGatewayName, timeout, func(o *unstructured.Unstructured) bool {
+	gw, err := pollGatewayAPIObject(ctx, dyn, gatewayGVR, ns, name, timeout, func(o *unstructured.Unstructured) bool {
 		addr = gatewayAddress(o)
 		return conditionTrue(o.Object, "Accepted", "status", "conditions") &&
 			conditionTrue(o.Object, "Programmed", "status", "conditions") && addr != ""
 	})
 	if err != nil {
 		accepted := conditionTrue(gw.Object, "Accepted", "status", "conditions")
-		hint := "set -gateway-api-class to a class whose Gateways get an address reachable from Pods"
+		hint := "use a GatewayClass whose Gateways get an address reachable from Pods"
 		if accepted {
-			hint = "raise -gateway-api-timeout if the address is still being provisioned, or " + hint
+			hint = "raise the timeout if the address is still being provisioned, or " + hint
 		}
-		return "", fmt.Errorf("Gateway %s of GatewayClass %s was not ready within %v (Accepted=%t, Programmed=%t, address=%q): %w; %s", gatewayAPIGatewayName, class, timeout.Round(time.Second),
+		return "", fmt.Errorf("Gateway %s of GatewayClass %s was not ready within %v (Accepted=%t, Programmed=%t, address=%q): %w; %s", name, class, timeout.Round(time.Second),
 			accepted, conditionTrue(gw.Object, "Programmed", "status", "conditions"), gatewayAddress(gw), err, hint)
 	}
 	return addr, nil
 }
 
-func waitForHTTPRouteAccepted(ctx context.Context, dyn dynamic.Interface, ns string, timeout time.Duration) error {
-	route, err := pollGatewayAPIObject(ctx, dyn, httpRouteGVR, ns, gatewayAPIRouteName, timeout, routeAcceptedByGateway)
+func waitForHTTPRouteAccepted(ctx context.Context, dyn dynamic.Interface, ns, name, gatewayName string, timeout time.Duration) error {
+	route, err := pollGatewayAPIObject(ctx, dyn, httpRouteGVR, ns, name, timeout, func(o *unstructured.Unstructured) bool {
+		return parentConditionsTrue(o, gatewayName, "Accepted", "ResolvedRefs")
+	})
 	if err != nil {
-		return fmt.Errorf("HTTPRoute %s was not Accepted with ResolvedRefs by Gateway %s within %v: %w; status: %s", gatewayAPIRouteName, gatewayAPIGatewayName, timeout.Round(time.Second), err, statusJSON(route))
+		return fmt.Errorf("HTTPRoute %s was not Accepted with ResolvedRefs by Gateway %s within %v: %w; status: %s", name, gatewayName, timeout.Round(time.Second), err, statusJSON(route))
 	}
 	return nil
 }
 
-// deleteGatewayAndWait deletes the HTTPRoute and Gateway and waits for the
-// Gateway to be gone, so that finalizers on it do not hold up the namespace.
-func deleteGatewayAndWait(ctx context.Context, dyn dynamic.Interface, ns string) error {
-	if err := dyn.Resource(httpRouteGVR).Namespace(ns).Delete(ctx, gatewayAPIRouteName, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
-		return fmt.Errorf("failed to delete HTTPRoute %s: %w", gatewayAPIRouteName, err)
-	}
-	if err := dyn.Resource(gatewayGVR).Namespace(ns).Delete(ctx, gatewayAPIGatewayName, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
-		return fmt.Errorf("failed to delete Gateway %s: %w", gatewayAPIGatewayName, err)
+type gatewayAPIObject struct {
+	gvr  schema.GroupVersionResource
+	name string
+}
+
+// deleteGatewayAndWait deletes the given objects in order, then the Gateway,
+// and waits for the Gateway to be gone, so that finalizers on it do not hold
+// up the namespace.
+func deleteGatewayAndWait(ctx context.Context, dyn dynamic.Interface, ns, name string, before ...gatewayAPIObject) error {
+	for _, o := range append(before, gatewayAPIObject{gatewayGVR, name}) {
+		if err := dyn.Resource(o.gvr).Namespace(ns).Delete(ctx, o.name, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
+			return fmt.Errorf("failed to delete %s %s: %w", o.gvr.Resource, o.name, err)
+		}
 	}
 	var lastAPIError error
 	err := wait.PollUntilContextTimeout(ctx, 2*time.Second, gatewayAPIDeleteTimeout, true, func(ctx context.Context) (bool, error) {
-		_, err := dyn.Resource(gatewayGVR).Namespace(ns).Get(ctx, gatewayAPIGatewayName, metav1.GetOptions{})
+		_, err := dyn.Resource(gatewayGVR).Namespace(ns).Get(ctx, name, metav1.GetOptions{})
 		switch {
 		case apierrors.IsNotFound(err):
 			return true, nil
@@ -361,7 +376,7 @@ func deleteGatewayAndWait(ctx context.Context, dyn dynamic.Interface, ns string)
 		}
 	})
 	if err != nil {
-		return fmt.Errorf("Gateway %s was not deleted within %v%s: %w", gatewayAPIGatewayName, gatewayAPIDeleteTimeout, lastAPIErrorSuffix(lastAPIError), err)
+		return fmt.Errorf("Gateway %s was not deleted within %v%s: %w", name, gatewayAPIDeleteTimeout, lastAPIErrorSuffix(lastAPIError), err)
 	}
 	return nil
 }
