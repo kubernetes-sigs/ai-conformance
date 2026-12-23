@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -115,17 +116,71 @@ func TestGatewayStatusHelpers(t *testing.T) {
 	route := func(parents ...any) *unstructured.Unstructured {
 		return &unstructured.Unstructured{Object: map[string]any{"status": map[string]any{"parents": parents}}}
 	}
-	if !routeAcceptedByGateway(route(parent("other", "False", "False"), parent(gatewayAPIGatewayName, "True", "True"))) {
+	if !parentConditionsTrue(route(parent("other", "False", "False"), parent(gatewayAPIGatewayName, "True", "True")), gatewayAPIGatewayName, "Accepted", "ResolvedRefs") {
 		t.Fatal("expected route accepted")
 	}
-	if !routeAcceptedByGateway(route(parent(gatewayAPIGatewayName, "False", "False"), parent(gatewayAPIGatewayName, "True", "True"))) {
+	if !parentConditionsTrue(route(parent(gatewayAPIGatewayName, "False", "False"), parent(gatewayAPIGatewayName, "True", "True")), gatewayAPIGatewayName, "Accepted", "ResolvedRefs") {
 		t.Fatal("expected a later accepted entry for the same Gateway to count")
 	}
-	if routeAcceptedByGateway(route(parent(gatewayAPIGatewayName, "True", "False"))) {
+	if parentConditionsTrue(route(parent(gatewayAPIGatewayName, "True", "False")), gatewayAPIGatewayName, "Accepted", "ResolvedRefs") {
 		t.Fatal("expected unresolved refs to fail")
 	}
-	if routeAcceptedByGateway(route(parent("other", "True", "True"))) {
+	if parentConditionsTrue(route(parent(gatewayAPIGatewayName, "False", "True")), gatewayAPIGatewayName, "Accepted", "ResolvedRefs") {
+		t.Fatal("expected a route that is not accepted to fail")
+	}
+	if !parentConditionsTrue(route(parent(gatewayAPIGatewayName, "True", "False")), gatewayAPIGatewayName, "Accepted") {
+		t.Fatal("expected only the requested conditions to be checked")
+	}
+	if parentConditionsTrue(route(parent("other", "True", "True")), gatewayAPIGatewayName, "Accepted", "ResolvedRefs") {
 		t.Fatal("expected other parent to be ignored")
+	}
+}
+
+// fakeDynWithGateway creates the Gateway through the client because the fake
+// tracker guesses the wrong plural for the Gateway kind.
+func fakeDynWithGateway(t *testing.T, gw *unstructured.Unstructured, objs ...runtime.Object) *dynamicfake.FakeDynamicClient {
+	t.Helper()
+	dyn := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme(), objs...)
+	if _, err := dyn.Resource(gatewayGVR).Namespace(gw.GetNamespace()).Create(context.Background(), gw, metav1.CreateOptions{}); err != nil {
+		t.Fatalf("failed to create Gateway: %v", err)
+	}
+	return dyn
+}
+
+func TestWaitForGatewayProgrammedErrorHasNoFlags(t *testing.T) {
+	gw := buildGateway("ns", "class")
+	gw.Object["status"] = map[string]any{"conditions": []any{map[string]any{"type": "Accepted", "status": "True"}}}
+	dyn := fakeDynWithGateway(t, gw)
+	_, err := waitForGatewayProgrammed(context.Background(), dyn, "ns", gatewayAPIGatewayName, "class", 10*time.Millisecond)
+	if err == nil || !strings.Contains(err.Error(), "Accepted=true, Programmed=false") {
+		t.Fatalf("expected a not ready error, got %v", err)
+	}
+	if strings.Contains(err.Error(), "-gateway-api-") || strings.Contains(err.Error(), "-gaie-") {
+		t.Fatalf("shared helper should not name one test's flags: %v", err)
+	}
+}
+
+func TestDeleteGatewayAndWait(t *testing.T) {
+	// The Gateway and HTTPRoute exist and the InferencePool does not.
+	dyn := fakeDynWithGateway(t, buildGateway("ns", "class"), buildHTTPRoute("ns"))
+	err := deleteGatewayAndWait(context.Background(), dyn, "ns", gatewayAPIGatewayName,
+		gatewayAPIObject{httpRouteGVR, gatewayAPIRouteName}, gatewayAPIObject{inferencePoolGVR, "missing"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	var deleted []string
+	for _, a := range dyn.Actions() {
+		if a.GetVerb() == "delete" {
+			deleted = append(deleted, a.GetResource().Resource)
+		}
+	}
+	if want := []string{"httproutes", "inferencepools", "gateways"}; !slices.Equal(deleted, want) {
+		t.Fatalf("deleted %v, want %v", deleted, want)
+	}
+	for _, o := range []gatewayAPIObject{{httpRouteGVR, gatewayAPIRouteName}, {gatewayGVR, gatewayAPIGatewayName}} {
+		if _, err := dyn.Resource(o.gvr).Namespace("ns").Get(context.Background(), o.name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+			t.Fatalf("%s %s still exists: %v", o.gvr.Resource, o.name, err)
+		}
 	}
 }
 
