@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -18,6 +19,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/restmapper"
 )
 
 // TestGangScheduling verifies the Gang Scheduling requirement.
@@ -82,7 +84,7 @@ func TestGangScheduling(t *testing.T) {
 			t.Fatalf("Failed to create positive job: %v", err)
 		}
 
-		verifyJobComplete(ctx, t, clientset, namespace, jobName)
+		verifyJobComplete(ctx, t, clientset, dynamicClient, namespace, jobName)
 	})
 
 	t.Run("NegativeGangScheduling", func(t *testing.T) {
@@ -154,7 +156,7 @@ func buildGenericGangSchedulingJob(ns, name string, parallelism int, cpuReq, mem
 	return job
 }
 
-func verifyJobComplete(ctx context.Context, t *testing.T, clientset kubernetes.Interface, namespace, jobName string) {
+func verifyJobComplete(ctx context.Context, t testing.TB, clientset kubernetes.Interface, dynamicClient dynamic.Interface, namespace, jobName string) {
 	t.Logf("Waiting for positive job %s to complete...", jobName)
 	err := wait.PollUntilContextTimeout(ctx, 2*time.Second, 2*time.Minute, true, func(ctx context.Context) (bool, error) {
 		job, err := clientset.BatchV1().Jobs(namespace).Get(ctx, jobName, metav1.GetOptions{})
@@ -184,26 +186,14 @@ func verifyJobComplete(ctx context.Context, t *testing.T, clientset kubernetes.I
 		t.Fatalf("Failed to get completed job for verification: %v", err)
 	}
 
-	// Verify the gang-job-labels are present on the completed job,
-	// confirming the gang scheduling configuration was in effect.
-	if *gangJobLabels != "" {
-		pairs := strings.Split(*gangJobLabels, ",")
-		for _, pair := range pairs {
-			kv := strings.SplitN(pair, "=", 2)
-			if len(kv) == 2 {
-				if val, ok := completedJob.Labels[kv[0]]; !ok || val != kv[1] {
-					t.Errorf("Expected gang scheduling label %s=%s on completed job, got labels: %v", kv[0], kv[1], completedJob.Labels)
-				}
-			}
-		}
-	}
-
 	pods, err := clientset.CoreV1().Pods(namespace).List(ctx, metav1.ListOptions{
 		LabelSelector: "job-name=" + jobName,
 	})
 	if err != nil {
 		t.Fatalf("Failed to list pods for completed job: %v", err)
 	}
+	// In a reused namespace, Pods of an earlier Job with the same name can still be there.
+	pods.Items = slices.DeleteFunc(pods.Items, func(pod corev1.Pod) bool { return !metav1.IsControlledBy(&pod, completedJob) })
 	if len(pods.Items) == 0 {
 		t.Fatalf("No pods found for completed job %s - job may not have been admitted by the gang scheduler", jobName)
 	}
@@ -215,6 +205,12 @@ func verifyJobComplete(ctx context.Context, t *testing.T, clientset kubernetes.I
 		t.Logf("  Pod %s: schedulerName=%s, nodeName=%s, phase=%s",
 			pod.Name, pod.Spec.SchedulerName, pod.Spec.NodeName, pod.Status.Phase)
 	}
+
+	evidence, err := gangSchedulerEvidence(ctx, clientset, dynamicClient, completedJob, pods.Items)
+	if err != nil {
+		t.Fatalf("Job %s completed, but nothing shows that gang scheduler %q handled it: %v", jobName, *gangSchedulerName, err)
+	}
+	t.Logf("  %s", evidence)
 
 	t.Logf("Positive job %s completed with %d pods verified", jobName, len(pods.Items))
 }
@@ -283,6 +279,12 @@ func applyGangSchedulerAdapter(ctx context.Context, t *testing.T, dynamicClient 
 	}
 }
 
+var volcanoPodGroupGVR = schema.GroupVersionResource{
+	Group:    "scheduling.volcano.sh",
+	Version:  "v1beta1",
+	Resource: "podgroups",
+}
+
 func applyVolcanoAdapter(ctx context.Context, t *testing.T, dynamicClient dynamic.Interface, job *batchv1.Job) error {
 	t.Helper()
 	t.Logf("Applying Volcano adapter for job %s...", job.Name)
@@ -316,22 +318,82 @@ func applyVolcanoAdapter(ctx context.Context, t *testing.T, dynamicClient dynami
 		},
 	}
 
-	gvr := schema.GroupVersionResource{
-		Group:    "scheduling.volcano.sh",
-		Version:  "v1beta1",
-		Resource: "podgroups",
-	}
-
-	if _, err := dynamicClient.Resource(gvr).Namespace(job.Namespace).Create(ctx, podGroup, metav1.CreateOptions{}); err != nil {
+	if _, err := dynamicClient.Resource(volcanoPodGroupGVR).Namespace(job.Namespace).Create(ctx, podGroup, metav1.CreateOptions{}); err != nil {
 		return fmt.Errorf("failed to create Volcano PodGroup for job %s: %w", job.Name, err)
 	}
 
 	t.Cleanup(func() {
 		t.Logf("Cleaning up Volcano PodGroup %s...", job.Name)
-		err := dynamicClient.Resource(gvr).Namespace(job.Namespace).Delete(ctx, job.Name, metav1.DeleteOptions{})
+		err := dynamicClient.Resource(volcanoPodGroupGVR).Namespace(job.Namespace).Delete(ctx, job.Name, metav1.DeleteOptions{})
 		if err != nil && !apierrors.IsNotFound(err) {
 			t.Logf("Failed to clean up Volcano PodGroup %s: %v", job.Name, err)
 		}
 	})
 	return nil
+}
+
+// gangSchedulerEvidence returns what shows that the scheduler named by
+// -gang-scheduler-name handled the completed Job, or an error if nothing does.
+// A Job that completed is not evidence, because the default scheduler can also
+// complete it.
+// The evidence does not show that the Pods ran at the same time.
+func gangSchedulerEvidence(ctx context.Context, clientset kubernetes.Interface, dynamicClient dynamic.Interface, job *batchv1.Job, pods []corev1.Pod) (string, error) {
+	switch *gangSchedulerName {
+	case "kueue":
+		return kueueEvidence(ctx, clientset, dynamicClient, job)
+	case "volcano":
+		return volcanoEvidence(ctx, dynamicClient, job, pods)
+	default:
+		return "", fmt.Errorf("unsupported gang-scheduler-name %q", *gangSchedulerName)
+	}
+}
+
+// kueueEvidence requires an Admitted Workload that is controlled by the Job.
+// Kueue admits a Workload as a whole and unsuspends its Job only after that.
+func kueueEvidence(ctx context.Context, clientset kubernetes.Interface, dynamicClient dynamic.Interface, job *batchv1.Job) (string, error) {
+	resources, err := restmapper.GetAPIGroupResources(clientset.Discovery())
+	if err != nil {
+		return "", fmt.Errorf("discover API resources: %w", err)
+	}
+	// Kueue releases serve different versions, so use the one the cluster prefers.
+	mapping, err := restmapper.NewDiscoveryRESTMapper(resources).RESTMapping(schema.GroupKind{Group: "kueue.x-k8s.io", Kind: "Workload"})
+	if err != nil {
+		return "", fmt.Errorf("the cluster does not serve the Kueue Workload API; install Kueue, or set -gang-scheduler-name to the gang scheduler that is installed: %w", err)
+	}
+
+	workloads, err := dynamicClient.Resource(mapping.Resource).Namespace(job.Namespace).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return "", fmt.Errorf("list Kueue Workloads: %w", err)
+	}
+	for i := range workloads.Items {
+		wl := &workloads.Items[i]
+		if !metav1.IsControlledBy(wl, job) {
+			continue
+		}
+		if !conditionTrue(wl.Object, "Admitted", "status", "conditions") {
+			return "", fmt.Errorf("Kueue Workload %s is not Admitted: status %s", wl.GetName(), statusJSON(wl))
+		}
+		return fmt.Sprintf("Kueue Workload %s (%s) is Admitted", wl.GetName(), mapping.Resource.Version), nil
+	}
+	return "", fmt.Errorf("no Kueue Workload belongs to the Job, so Kueue did not manage it; set -gang-scheduler-namespace and -gang-job-labels so that the Job uses a LocalQueue")
+}
+
+// volcanoEvidence requires that every Pod was left to Volcano and that Volcano
+// scheduled at least minMember Pods of the PodGroup.
+func volcanoEvidence(ctx context.Context, dynamicClient dynamic.Interface, job *batchv1.Job, pods []corev1.Pod) (string, error) {
+	for _, pod := range pods {
+		if pod.Spec.SchedulerName != "volcano" {
+			return "", fmt.Errorf("Pod %s has schedulerName %q, want \"volcano\"", pod.Name, pod.Spec.SchedulerName)
+		}
+	}
+	podGroup, err := dynamicClient.Resource(volcanoPodGroupGVR).Namespace(job.Namespace).Get(ctx, job.Name, metav1.GetOptions{})
+	if err != nil {
+		return "", fmt.Errorf("get Volcano PodGroup: %w", err)
+	}
+	// Volcano sets these two phases only when at least minMember Pods are scheduled.
+	phase, _, _ := unstructured.NestedString(podGroup.Object, "status", "phase")
+	if phase != "Running" && phase != "Completed" {
+		return "", fmt.Errorf("Volcano PodGroup %s does not show minMember Pods scheduled: status %s", podGroup.GetName(), statusJSON(podGroup))
+	}
+	return fmt.Sprintf("Volcano PodGroup %s is %s", podGroup.GetName(), phase), nil
 }
